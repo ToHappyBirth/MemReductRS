@@ -254,6 +254,8 @@ unsafe extern "system" {
         template: *mut c_void,
     ) -> *mut c_void;
     fn FlushFileBuffers(handle: *mut c_void) -> i32;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapCompact(heap: *mut c_void, flags: u32) -> usize;
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -304,6 +306,12 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+    fn FindWindowExW(
+        parent: *mut c_void,
+        after: *mut c_void,
+        class: *const u16,
+        title: *const u16,
+    ) -> *mut c_void;
     fn ShowWindow(hwnd: *mut c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     fn SetWindowCompositionAttribute(hwnd: *mut c_void, data: *mut WindowCompositionAttributeData) -> i32;
@@ -320,6 +328,8 @@ const DWMWA_BORDER_COLOR: u32 = 34;
 const DWMWCP_ROUND: u32 = 2;
 const DWMWCP_DONOTROUND: u32 = 1;
 const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_DISABLED: i32 = 0;
+const ACCENT_ENABLE_TRANSPARENTGRADIENT: i32 = 2;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: i32 = 4;
 
 /// 给窗口启用深色 + Win11 圆角 + 去描边；`backdrop` 为真时额外开启系统亚克力材质。
@@ -394,11 +404,15 @@ pub fn prepare_glass(hwnd: *mut c_void) -> bool {
 }
 
 fn apply_accent(hwnd: *mut c_void, color: u32) -> bool {
+    set_accent_policy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, 2, color)
+}
+
+fn set_accent_policy(hwnd: *mut c_void, state: i32, flags: i32, gradient_color: u32) -> bool {
     unsafe {
         let mut accent = AccentPolicy {
-            state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            flags: 2,
-            gradient_color: color,
+            state,
+            flags,
+            gradient_color,
             animation_id: 0,
         };
         let mut data = WindowCompositionAttributeData {
@@ -409,6 +423,63 @@ fn apply_accent(hwnd: *mut c_void, color: u32) -> bool {
 
         SetWindowCompositionAttribute(hwnd, &mut data) != 0
     }
+}
+
+// ---------------------------------------------------------------- 任务栏外观
+
+const TASKBAR_CLASS: &str = "Shell_TrayWnd";
+const TASKBAR_SECONDARY_CLASS: &str = "Shell_SecondaryTrayWnd";
+
+/// 枚举主任务栏与所有副显示器任务栏（副屏任务栏是各自的顶层窗口）。
+pub fn taskbar_windows() -> Vec<usize> {
+    unsafe {
+        let mut windows = Vec::new();
+        let primary = wide(TASKBAR_CLASS);
+        let hwnd = FindWindowW(primary.as_ptr(), std::ptr::null());
+
+        if !hwnd.is_null() {
+            windows.push(hwnd as usize);
+        }
+
+        let secondary = wide(TASKBAR_SECONDARY_CLASS);
+        let mut after: *mut c_void = std::ptr::null_mut();
+
+        loop {
+            let hwnd = FindWindowExW(std::ptr::null_mut(), after, secondary.as_ptr(), std::ptr::null());
+
+            if hwnd.is_null() {
+                break;
+            }
+
+            windows.push(hwnd as usize);
+            after = hwnd;
+        }
+
+        windows
+    }
+}
+
+/// 把所有任务栏背景设为与 TranslucentTB「透明」一致的效果；`false` 恢复系统默认外观。
+pub fn set_taskbar_transparent(enabled: bool) -> bool {
+    let (state, flags) = if enabled {
+        (ACCENT_ENABLE_TRANSPARENTGRADIENT, 2)
+    } else {
+        (ACCENT_DISABLED, 0)
+    };
+
+    let mut applied = false;
+
+    for hwnd in taskbar_windows() {
+        applied |= set_accent_policy(hwnd as *mut c_void, state, flags, 0);
+    }
+
+    applied
+}
+
+/// 压缩当前进程堆：回收已无有效内容的堆页（对应 TranslucentTB 的「压缩 Thunk 堆」）。
+/// 返回压缩后最大可用块大小，0 表示没有可回收内容或调用失败。
+pub fn compact_heap() -> usize {
+    unsafe { HeapCompact(GetProcessHeap(), 0) }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -802,6 +873,10 @@ pub fn is_windows_8_1_or_later() -> bool {
 
 pub fn is_windows_10_or_later() -> bool {
     os_version().major >= 10
+}
+
+pub fn windows_build() -> u32 {
+    os_version().build
 }
 
 // ---------------------------------------------------------------- 提权

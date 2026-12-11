@@ -1,0 +1,18 @@
+[package]
+name = "memreduct-tap"
+version = "0.1.0"
+edition = "2021"
+
+# 注入 explorer.exe 的辅助 DLL：不依赖任何 crate。
+# 由主程序的 build.rs 调用 cargo 构建，再把产物嵌入主 exe。
+[dependencies]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -15,9 +15,11 @@ Windows 内存清理工具 [Mem Reduct](https://github.com/henrypp/memreduct) �
   - 达到阈值（如 90%）后若清理完内存仍高于阈值，会每隔 30 秒自动再清理一次
   - 按周期清理：周期 30 ~ 120 分钟，滑块刻度 60 / 90
   - 自动清理不会弹出进度窗，只在主界面状态栏显示清理结果
+  - 周期清理结束后追加一次进程堆压缩（Thunk 堆）；若本次清理已包含工作集清理，堆页已一并释放，则跳过
 - 托盘常驻
   - 圆球图标内显示物理内存占用百分比，按占用变色（<50 绿、50~79 淡蓝、80~89 浅红、≥90 深红）
   - 悬停显示提示：物理内存 / 页面文件 / 缓存占用
+- 任务栏透明（默认开启）：与 TranslucentTB 的「透明」一致，在桌面、任意窗口、窗口最大化、开始菜单、搜索、任务视图、节电模式等场景下都保持全透明；支持多显示器任务栏，Explorer 重启或主题变化后自动重新应用，取消勾选或退出程序时恢复系统默认外观
 - 开机自启、启动时隐藏到托盘（自启通过登录计划任务以最高权限启动，避免提权程序被 UAC 拦截）
 - 清理弹窗：屏幕居中置顶，20% 不透明度、10px 圆角、抗锯齿环形进度，完成后显示 OK 并在 1 秒后自动关闭
 
@@ -29,7 +31,7 @@ Windows 内存清理工具 [Mem Reduct](https://github.com/henrypp/memreduct) �
 | --- | --- |
 | 左键单击 | 无响应 |
 | 左键双击 | 立即清理，圆球图标播放旋转扫描动画直到清理结束 |
-| 右键 | 弹出菜单：显示/隐藏、立即清理、超阈值时自动清理、按周期自动清理、清理区域、开机自启、设置…、退出 |
+| 右键 | 弹出菜单：显示/隐藏、立即清理、超阈值时自动清理、按周期自动清理、清理区域、开机自启、任务栏透明、设置…、退出 |
 
 关闭主窗口只会隐藏到托盘，退出请使用托盘菜单的「退出」。
 
@@ -88,6 +90,7 @@ release 构建会通过 [build.rs](build.rs) 嵌入 `requireAdministrator` 清�
 | `AutoreductIntervalEnable` | 是否启用按周期自动清理 |
 | `AutoreductIntervalValue` | 周期分钟数（读取时限制在 30 ~ 120） |
 | `IsStartMinimized` | 启动时隐藏到托盘 |
+| `TaskbarTransparent` | 任务栏透明（默认开启），关闭/退出时恢复系统默认外观 |
 | `IsAllowStandbyListCleanup` | 是否允许清理待机列表 |
 | `ReductMask2` | 勾选的清理区域位掩码 |
 | `StatisticLastReduct` | 上次清理时间戳 |
@@ -100,9 +103,11 @@ release 构建会通过 [build.rs](build.rs) 嵌入 `requireAdministrator` 清�
 | [src/ui.rs](src/ui.rs) | 主窗口与清理弹窗：消息循环、自绘控件、动画、图层渲染 |
 | [src/win.rs](src/win.rs) | user32 / gdi32 / shell32 声明（raw-dylib）与绘图封装 |
 | [src/tray.rs](src/tray.rs) | 托盘图标（GDI 绘制圆球与数字）、悬停提示、原生右键菜单 |
-| [src/sys.rs](src/sys.rs) | 内存采集、NT 清理接口、权限、自启计划任务、DWM 窗口样式 |
+| [src/sys.rs](src/sys.rs) | 内存采集、NT 清理接口、权限、自启计划任务、任务栏透明（Win10 回退）、堆压缩、DWM 窗口样式 |
+| [src/taskbar.rs](src/taskbar.rs) | 任务栏透明：内嵌注入 DLL 提取、注入 Explorer、命名管道下发开关命令 |
+| [taskbar-tap](taskbar-tap/src/lib.rs) | 注入用 DLL：借 XAML 诊断接口替换任务栏背景矩形的 Fill 画刷 |
 | [src/config.rs](src/config.rs) | INI 读取/写入、portable 路径解析 |
-| [build.rs](build.rs) | 生成图标 / UAC 清单资源并交给链接器嵌入 |
+| [build.rs](build.rs) | 生成图标 / UAC 清单资源并交给链接器嵌入，同时构建内嵌的注入 DLL |
 | [assets/app.ico](assets/app.ico) | 16 ~ 256 多尺寸程序图标 |
 
 ## 实现说明
@@ -117,3 +122,4 @@ release 构建会通过 [build.rs](build.rs) 嵌入 `requireAdministrator` 清�
 
 - 清理弹窗是“真实透明”而非模糊毛玻璃：Windows 上模糊背景层与逐像素透视无法同时保留
 - 清理待机列表等区域需要管理员权限，未提权时相关项会失败（`-clean` 模式会提示失败数量与首个 NTSTATUS）
+- Windows 11 的任务栏由 XAML 绘制，`SetWindowCompositionAttribute` 对它无效，透明效果靠把内置 DLL 注入 Explorer 实现；个别杀毒软件可能拦截该注入，此时任务栏会保持系统默认外观

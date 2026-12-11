@@ -2,6 +2,7 @@
 
 mod config;
 mod sys;
+mod taskbar;
 mod tray;
 mod ui;
 mod win;

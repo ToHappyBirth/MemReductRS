@@ -292,6 +292,7 @@ pub const WM_MBUTTONUP: u32 = 0x0208;
 pub const WM_MBUTTONDBLCLK: u32 = 0x0209;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_THEMECHANGED: u32 = 0x031A;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_APP: u32 = 0x8000;

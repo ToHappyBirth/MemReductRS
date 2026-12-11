@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::sys::{self, CleanOutcome, MemoryInfo};
+use crate::taskbar;
 use crate::tray::{Action, Tray, TrayHandle};
 use crate::win::*;
 
@@ -78,6 +79,7 @@ enum Id {
     Clean,
     Autorun,
     StartMin,
+    Taskbar,
     Region(u8),
     Auto,
     SliderLimit,
@@ -162,6 +164,8 @@ pub struct App {
     autorun_user_set: bool,
     /// 后台线程查询到的自启状态；消息只做通知，定时器兜底取走。
     autorun_result: Arc<Mutex<Option<bool>>>,
+    /// 周期自动清理结束后是否需要压缩进程堆（Thunk 堆）。
+    compact_heap_pending: bool,
     start_minimized: bool,
     results: Vec<String>,
 
@@ -201,6 +205,7 @@ impl App {
             autorun: false,
             autorun_user_set: false,
             autorun_result: Arc::new(Mutex::new(None)),
+            compact_heap_pending: false,
             start_minimized,
             results: Vec::new(),
             tab: Tab::Home,
@@ -315,6 +320,10 @@ impl App {
             SetTimer(self.hwnd, TIMER_TICK, 1000, std::ptr::null());
         }
 
+        if self.config.get_bool("TaskbarTransparent", true) {
+            taskbar::set(true);
+        }
+
         !self.start_minimized
     }
 
@@ -346,6 +355,30 @@ impl App {
 
         if let Ok(mut slot) = self.autorun_result.lock() {
             *slot = None;
+        }
+    }
+
+    // ------------------------------------------------------------ 任务栏透明
+
+    /// 切换任务栏透明；关闭时恢复系统默认外观。
+    fn toggle_taskbar(&mut self) {
+        let value = !self.config.get_bool("TaskbarTransparent", true);
+
+        self.config.set_bool("TaskbarTransparent", value);
+        taskbar::set(value);
+
+        self.invalidate();
+    }
+
+    /// Explorer 重启后任务栏会重建，需要由 `taskbar` 重新注入并下发。
+    fn sync_taskbar(&mut self) {
+        taskbar::sync(self.config.get_bool("TaskbarTransparent", true));
+    }
+
+    /// 主题/视觉样式变化后系统可能重置任务栏外观，无条件重新应用一次。
+    fn reapply_taskbar(&mut self) {
+        if self.config.get_bool("TaskbarTransparent", true) {
+            taskbar::set(true);
         }
     }
 
@@ -1054,6 +1087,7 @@ impl App {
         match id {
             Id::Autorun => self.autorun,
             Id::StartMin => self.config.get_bool("IsStartMinimized", false),
+            Id::Taskbar => self.config.get_bool("TaskbarTransparent", true),
             Id::Region(bit) => self.config.reduct_mask() & bit != 0,
             Id::Auto => self.config.get_bool("AutoreductEnable", false),
             Id::Interval => self.config.get_bool("AutoreductIntervalEnable", false),
@@ -1241,6 +1275,7 @@ impl App {
                 let value = !self.config.get_bool("IsStartMinimized", false);
                 self.config.set_bool("IsStartMinimized", value);
             }
+            Id::Taskbar => self.toggle_taskbar(),
             Id::Region(bit) => {
                 let mask = self.config.reduct_mask();
                 self.config.set_reduct_mask(mask ^ bit);
@@ -1371,6 +1406,7 @@ impl App {
                 let mask = self.config.reduct_mask();
                 self.config.set_reduct_mask(mask ^ bit);
             }
+            Action::ToggleTaskbar => self.toggle_taskbar(),
         }
 
         self.invalidate();
@@ -1407,6 +1443,7 @@ impl App {
                     self.target = 0.0;
                     self.dialog_done = false;
                     self.done_at = None;
+                    self.compact_heap_pending = false;
 
                     self.stop_clean_animation();
 
@@ -1423,6 +1460,8 @@ impl App {
         if pending.is_none() {
             self.check_autoclean();
         }
+
+        self.sync_taskbar();
 
         let percent = self.info.physical.percent.round() as i32;
         let tip = tooltip(&self.info);
@@ -1460,6 +1499,9 @@ impl App {
             && elapsed >= self.config.interval() as i64 * 60;
 
         if over_threshold || interval_due {
+            // 周期清理结束后再压缩进程堆；已包含工作集清理时堆页已被一并释放，无需压缩
+            self.compact_heap_pending = interval_due;
+
             self.start_clean(true);
         }
     }
@@ -1564,6 +1606,8 @@ impl App {
         });
 
         let Some((_, outcome, released)) = data else {
+            self.compact_heap_pending = false;
+
             return;
         };
 
@@ -1590,6 +1634,17 @@ impl App {
         };
 
         self.push_result(record);
+
+        // 周期自动清理：再压缩一次进程堆。若本次清理包含工作集清理，
+        // 堆页已随工作集一起被释放，无需重复压缩
+        if self.compact_heap_pending {
+            self.compact_heap_pending = false;
+
+            if self.config.reduct_mask() & sys::MASK_WORKINGSET == 0 {
+                sys::compact_heap();
+                self.push_result(format!("[{}] 已压缩进程堆（Thunk 堆）", sys::local_timestamp()));
+            }
+        }
 
         self.target = 100.0;
         self.dialog_done = true;
@@ -1647,6 +1702,9 @@ impl App {
         if let Some(tray) = self.tray.as_ref() {
             tray.shutdown();
         }
+
+        // 退出时把任务栏恢复为系统默认外观
+        taskbar::shutdown();
 
         unsafe {
             KillTimer(self.hwnd, TIMER_TICK);
@@ -1735,6 +1793,7 @@ fn settings_row_list() -> Vec<Row> {
     let mut rows = vec![
         Row::Check(Id::Autorun, "随系统启动"),
         Row::Check(Id::StartMin, "启动时隐藏到托盘"),
+        Row::Check(Id::Taskbar, "任务栏透明"),
         Row::Separator,
         Row::Label("要清理的内存区域"),
     ];
@@ -2242,6 +2301,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, wparam: usize, lpa
             }
             WM_TRAY => {
                 handle_tray(hwnd, lparam);
+
+                0
+            }
+            WM_THEMECHANGED => {
+                with_app(|app| app.reapply_taskbar());
 
                 0
             }

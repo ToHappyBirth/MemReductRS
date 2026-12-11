@@ -18,6 +18,7 @@ const ID_INTERVAL: usize = 4;
 const ID_AUTORUN: usize = 5;
 const ID_SETTINGS: usize = 6;
 const ID_EXIT: usize = 7;
+const ID_TASKBAR: usize = 8;
 const ID_REGION_BASE: usize = 100;
 
 /// 清理动画：帧数与帧间隔。
@@ -32,6 +33,7 @@ pub enum Action {
     ToggleAuto,
     ToggleInterval,
     ToggleAutorun,
+    ToggleTaskbar,
     ToggleRegion(u8),
 }
 
@@ -345,6 +347,17 @@ impl Tray {
                 ID_AUTORUN,
                 "开机自启",
             );
+            append(
+                menu,
+                MF_STRING
+                    | if config.get_bool("TaskbarTransparent", true) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                ID_TASKBAR,
+                "任务栏透明",
+            );
             append(menu, MF_STRING, ID_SETTINGS, "设置…");
             append(menu, MF_STRING, ID_EXIT, "退出");
 
@@ -381,6 +394,7 @@ impl Tray {
                 ID_AUTO => Some(Action::ToggleAuto),
                 ID_INTERVAL => Some(Action::ToggleInterval),
                 ID_AUTORUN => Some(Action::ToggleAutorun),
+                ID_TASKBAR => Some(Action::ToggleTaskbar),
                 value if value >= ID_REGION_BASE => sys::REGIONS
                     .get(value - ID_REGION_BASE)
                     .map(|(bit, _)| Action::ToggleRegion(*bit)),

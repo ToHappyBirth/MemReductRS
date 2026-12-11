@@ -14,6 +14,43 @@ fn main() {
     if let Some(resource) = build_resources(manifest) {
         println!("cargo:rustc-link-arg={}", resource.display());
     }
+
+    build_tap();
+}
+
+/// 构建任务栏注入 DLL 并复制到 OUT_DIR，供主程序 `include_bytes!` 内嵌。
+///
+/// 该 DLL 是独立 crate，用它自己的 target 目录构建，避免和外层构建争用产物锁。
+fn build_tap() {
+    println!("cargo:rerun-if-changed=taskbar-tap/Cargo.toml");
+    println!("cargo:rerun-if-changed=taskbar-tap/src/lib.rs");
+
+    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("缺少 CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("缺少 OUT_DIR"));
+    let target = std::env::var("TARGET").expect("缺少 TARGET");
+    let target_dir = manifest_dir.join("target").join("taskbar-tap");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+    let status = std::process::Command::new(cargo)
+        .current_dir(&manifest_dir)
+        .arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(manifest_dir.join("taskbar-tap").join("Cargo.toml"))
+        .arg("--target")
+        .arg(&target)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .expect("无法启动 cargo 构建任务栏注入 DLL");
+
+    assert!(status.success(), "任务栏注入 DLL 构建失败");
+
+    let dll = target_dir.join(&target).join("release").join("memreduct_tap.dll");
+    let dest = out_dir.join("memreduct_tap.dll");
+
+    std::fs::copy(&dll, &dest)
+        .unwrap_or_else(|error| panic!("复制 {} 失败：{error}", dll.display()));
 }
 
 const MANIFEST: &str = concat!(
