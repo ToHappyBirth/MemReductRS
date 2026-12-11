@@ -3,13 +3,15 @@
 //! 所有控件（标签页、复选框、滑块、按钮、进度条、关闭按钮）都是手工绘制与
 //! 命中测试，行为与之前的 egui 版本保持一致。
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 use crate::sys::{self, CleanOutcome, MemoryInfo};
-use crate::tray::{Action, Tray};
+use crate::tray::{Action, Tray, TrayHandle};
 use crate::win::*;
 
 pub const APP_TITLE: &str = "Mem Reduct RS";
@@ -26,6 +28,12 @@ const WM_CLEAN_DONE: u32 = WM_APP + 2;
 
 const AUTOREDUCT_COOLDOWN: i64 = 30;
 const DIALOG_HOLD: Duration = Duration::from_secs(1);
+/// 清理超时后先关闭进度弹窗，避免置顶遮挡；此时仍认为清理在进行。
+const CLEAN_TIMEOUT: Duration = Duration::from_secs(60);
+/// 超过该时长清理仍未返回，则放弃本次清理并允许重新发起（迟到的结果会被丢弃）。
+const CLEAN_ABANDON_TIMEOUT: Duration = Duration::from_secs(180);
+/// 放弃清理后暂停自动清理的时长，避免内核持续卡死时反复新起线程。
+const AUTO_SUPPRESS_AFTER_ABANDON: Duration = Duration::from_secs(600);
 
 // ---------------------------------------------------------------- 配色
 
@@ -43,7 +51,6 @@ const TRACK_BG: u32 = rgb(48, 52, 59);
 const BOX_BG: u32 = rgb(40, 43, 50);
 const BOX_BORDER: u32 = rgb(70, 75, 84);
 const BOX_BORDER_HOVER: u32 = rgb(110, 118, 132);
-const DANGER: u32 = rgb(214, 74, 68);
 const BUTTON: u32 = rgb(56, 60, 68);
 const BUTTON_HOVER: u32 = rgb(72, 77, 86);
 const BUTTON_DOWN: u32 = rgb(48, 52, 59);
@@ -111,6 +118,28 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TrayCmd {
+    Show,
+    Menu,
+}
+
+/// 需要等可变借用释放后再执行的窗口操作。
+///
+/// `ShowWindow`、`SendMessage(WM_NCLBUTTONDOWN)`、`SetCapture` 等 API 会同步派发消息，
+/// 若此时仍持有 `&mut App`，嵌套的窗口过程会再次构造可变借用（别名 → UB）。
+#[derive(Clone, Copy)]
+enum Pending {
+    Show,
+    Hide,
+    Capture,
+    ReleaseCapture,
+    CaptionDrag,
+    OpenDialog,
+    CloseDialog,
+    DestroyMain,
+}
+
 struct Item {
     id: Id,
     rect: Rect,
@@ -128,7 +157,7 @@ pub struct App {
     elevated: bool,
     autorun: bool,
     start_minimized: bool,
-    status: String,
+    results: Vec<String>,
 
     tab: Tab,
     settings_scroll: i32,
@@ -138,12 +167,16 @@ pub struct App {
     drag_value: u32,
 
     cleaning: bool,
+    clean_started: Option<Instant>,
+    clean_generation: u64,
+    clean_result: Arc<Mutex<Vec<(u64, CleanOutcome, u64)>>>,
+    auto_suppressed_until: Option<Instant>,
     progress: f32,
     target: f32,
     dialog_done: bool,
     done_at: Option<Instant>,
 
-    tray: Option<Tray>,
+    tray: Option<TrayHandle>,
     fonts: HashMap<(i32, i32), HFONT>,
     last_tray_click: Option<Instant>,
 }
@@ -161,7 +194,7 @@ impl App {
             elevated: false,
             autorun: false,
             start_minimized,
-            status: String::new(),
+            results: Vec::new(),
             tab: Tab::Home,
             settings_scroll: 0,
             hover: None,
@@ -169,6 +202,10 @@ impl App {
             active_slider: None,
             drag_value: 0,
             cleaning: false,
+            clean_started: None,
+            clean_generation: 0,
+            clean_result: Arc::new(Mutex::new(Vec::new())),
+            auto_suppressed_until: None,
             progress: 0.0,
             target: 0.0,
             dialog_done: false,
@@ -227,7 +264,8 @@ impl App {
 
     // ------------------------------------------------------------ 启动
 
-    fn setup(&mut self) {
+    /// 初始化；返回是否需要显示主窗口（显示动作由调用方在不持有借用时执行）。
+    fn setup(&mut self) -> bool {
         self.elevated = sys::is_elevated();
 
         if self.elevated {
@@ -235,22 +273,14 @@ impl App {
         }
 
         self.autorun = sys::autorun_enabled();
-        self.status = if self.elevated {
-            "已以管理员权限运行".into()
-        } else {
-            "未提权：部分内存区域无法清理".into()
-        };
-
-        // 深色 + 圆角 + 去描边；系统不支持亚克力时同样不影响绘制。
-        let _ = sys::prepare_window(self.hwnd, true);
 
         let tip = tooltip(&self.info);
 
-        self.tray = Tray::new(self.hwnd, &tip);
+        self.tray = TrayHandle::spawn(self.hwnd, &tip);
 
         let percent = self.info.physical.percent.round() as i32;
 
-        if let Some(tray) = self.tray.as_mut() {
+        if let Some(tray) = self.tray.as_ref() {
             tray.update(percent, &tip);
         }
 
@@ -258,9 +288,7 @@ impl App {
             SetTimer(self.hwnd, TIMER_TICK, 1000, std::ptr::null());
         }
 
-        if !self.start_minimized {
-            self.show_window();
-        }
+        !self.start_minimized
     }
 
     // ------------------------------------------------------------ 布局
@@ -379,6 +407,9 @@ impl App {
 
                 SelectObject(memory, old);
                 DeleteObject(bitmap);
+            } else if !bitmap.is_null() {
+                // 内存 DC 创建失败时也不能丢掉已创建的位图
+                DeleteObject(bitmap);
             }
 
             if !memory.is_null() {
@@ -407,12 +438,19 @@ impl App {
 
         let close = rect_of(&items, Id::Close);
         let close_hover = self.hover == Some(Id::Close);
+        let close_pressed = self.pressed == Some(Id::Close);
 
-        if close_hover {
-            fill_round(hdc, close, self.s(7.0), DANGER);
+        // 与「立即清理」按钮一致的悬停 / 按下底色
+        if close_hover || close_pressed {
+            fill_round(
+                hdc,
+                close,
+                self.s(8.0),
+                if close_pressed { BUTTON_DOWN } else { BUTTON_HOVER },
+            );
         }
 
-        let color = if close_hover { WHITE } else { MUTED };
+        let color = if close_hover || close_pressed { WHITE } else { MUTED };
         let offset = self.s(5.0);
         let width = self.s(1.5).max(1);
 
@@ -573,18 +611,37 @@ impl App {
             false,
         );
 
-        let status = self.status.clone();
+        // 清理记录：时间 + 释放量，只保留最近 5 条，按时间正序
+        let mut line_y = y + self.s(20.0);
 
-        if !status.is_empty() {
+        if !self.elevated {
             self.text(
                 hdc,
-                &status,
-                Rect::new(self.s(12.0), y + self.s(20.0), rc.width() - self.s(24.0), self.s(60.0)),
-                DT_LEFT | DT_WORDBREAK,
+                "未提权：部分内存区域无法清理",
+                Rect::new(self.s(12.0), line_y, rc.width() - self.s(24.0), self.s(16.0)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 MUTED,
                 10.0,
                 false,
             );
+
+            line_y += self.s(18.0);
+        }
+
+        let records = self.results.clone();
+
+        for record in &records {
+            self.text(
+                hdc,
+                record,
+                Rect::new(self.s(12.0), line_y, rc.width() - self.s(24.0), self.s(16.0)),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                MUTED,
+                9.5,
+                false,
+            );
+
+            line_y += self.s(16.0);
         }
 
         // 立即清理
@@ -979,7 +1036,7 @@ impl App {
         ((min as f32 + fraction * (max - min) as f32).round() as u32).clamp(min, max)
     }
 
-    fn on_lbutton_down(&mut self, x: i32, y: i32) {
+    fn on_lbutton_down(&mut self, x: i32, y: i32) -> Option<Pending> {
         let rc = client_rect(self.hwnd);
         let items = self.layout(rc);
         let hit = items
@@ -991,30 +1048,28 @@ impl App {
             Some((rect, id @ (Id::SliderLimit | Id::SliderInterval))) => {
                 self.active_slider = Some(id);
                 self.drag_value = self.value_from_x(id, rect, x);
-
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
-
                 self.invalidate();
+
+                Some(Pending::Capture)
             }
             Some((_, id)) => {
                 self.pressed = Some(id);
                 self.invalidate();
+
+                None
             }
             None => {
                 if y < self.s(34.0) {
-                    // 标题区域拖动窗口
-                    unsafe {
-                        ReleaseCapture();
-                        SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-                    }
+                    // 标题区域拖动窗口，实际调用放到借用释放之后
+                    return Some(Pending::CaptionDrag);
                 }
+
+                None
             }
         }
     }
 
-    fn on_lbutton_up(&mut self, x: i32, y: i32) {
+    fn on_lbutton_up(&mut self, x: i32, y: i32) -> Option<Pending> {
         if let Some(id) = self.active_slider.take() {
             match id {
                 Id::SliderLimit => self.config.set_u32("AutoreductValue", self.drag_value),
@@ -1022,22 +1077,23 @@ impl App {
                 _ => {}
             }
 
-            unsafe {
-                ReleaseCapture();
-            }
-
             self.invalidate();
 
-            return;
+            return Some(Pending::ReleaseCapture);
         }
 
-        if let Some(pressed) = self.pressed.take() {
+        let pressed = self.pressed.take();
+        let mut pending = None;
+
+        if let Some(pressed) = pressed {
             if self.hit_test(x, y) == Some(pressed) {
-                self.activate(pressed);
+                pending = self.activate(pressed);
             }
 
             self.invalidate();
         }
+
+        pending
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
@@ -1102,12 +1158,18 @@ impl App {
         true
     }
 
-    fn activate(&mut self, id: Id) {
+    fn activate(&mut self, id: Id) -> Option<Pending> {
+        let mut pending = None;
+
         match id {
-            Id::Close => self.hide_window(),
+            Id::Close => return Some(Pending::Hide),
             Id::TabHome => self.tab = Tab::Home,
             Id::TabSettings => self.tab = Tab::Settings,
-            Id::Clean => self.start_clean(false),
+            Id::Clean => {
+                if self.start_clean(false) {
+                    pending = Some(Pending::OpenDialog);
+                }
+            }
             Id::Autorun => {
                 let value = !self.autorun;
 
@@ -1139,56 +1201,39 @@ impl App {
         }
 
         self.invalidate();
+
+        pending
     }
 
     // ------------------------------------------------------------ 窗口
 
-    fn show_window(&mut self) {
-        unsafe {
-            ShowWindow(self.hwnd, SW_SHOW);
+    /// 跟随系统 DPI 变化更新缩放，并释放旧的字体句柄。
+    /// 返回系统建议的窗口矩形，由调用方在借用释放后执行 `SetWindowPos`。
+    fn on_dpi_changed(&mut self, wparam: usize, lparam: isize) -> Option<Rect> {
+        let dpi = (wparam & 0xFFFF) as u32;
 
-            // 前台锁会让 SetForegroundWindow 失效，先切一次 topmost 强制提到最前
-            SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST as HWND,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-            SetWindowPos(
-                self.hwnd,
-                HWND_NOTOPMOST as HWND,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
-            );
-            SetForegroundWindow(self.hwnd);
-
-            InvalidateRect(self.hwnd, std::ptr::null(), 0);
+        if dpi == 0 {
+            return None;
         }
-    }
 
-    fn hide_window(&mut self) {
-        unsafe {
-            ShowWindow(self.hwnd, SW_HIDE);
-        }
-    }
+        self.scale = dpi as f32 / 96.0;
 
-    fn toggle_window(&mut self) {
-        if unsafe { IsWindowVisible(self.hwnd) } != 0 {
-            self.hide_window();
-        } else {
-            self.show_window();
+        for (_, font) in self.fonts.drain() {
+            unsafe {
+                DeleteObject(font);
+            }
         }
+
+        let suggested = unsafe { *&*(lparam as *const Rect) };
+
+        self.invalidate();
+
+        Some(suggested)
     }
 
     // ------------------------------------------------------------ 托盘
 
-    fn on_tray(&mut self, lparam: isize) {
+    fn classify_tray(&mut self, lparam: isize) -> Option<TrayCmd> {
         let event = (lparam as u32) & 0xFFFF;
 
         match event {
@@ -1201,40 +1246,44 @@ impl App {
                     // 左键单击不响应，只有双击才打开主界面
                     Some(previous) if now.duration_since(previous) <= threshold => {
                         self.last_tray_click = None;
-                        self.show_window();
+
+                        Some(TrayCmd::Show)
                     }
-                    _ => self.last_tray_click = Some(now),
+                    _ => {
+                        self.last_tray_click = Some(now);
+
+                        None
+                    }
                 }
             }
             // 旧版回调（NIM_SETVERSION 未生效时）
-            WM_LBUTTONDBLCLK => self.show_window(),
-            WM_CONTEXTMENU | WM_RBUTTONUP => self.open_tray_menu(),
-            _ => {}
+            WM_LBUTTONDBLCLK => Some(TrayCmd::Show),
+            WM_CONTEXTMENU | WM_RBUTTONUP => Some(TrayCmd::Menu),
+            _ => None,
         }
     }
 
-    fn open_tray_menu(&mut self) {
-        let action = match self.tray.as_mut() {
-            Some(tray) => tray.show_menu(&self.config, self.autorun),
-            None => None,
-        };
+    fn handle_action(&mut self, action: Action) -> Option<Pending> {
+        let mut pending = None;
 
-        if let Some(action) = action {
-            self.handle_action(action);
-        }
-    }
-
-    fn handle_action(&mut self, action: Action) {
         match action {
-            Action::ToggleWindow => self.toggle_window(),
-            Action::Clean => self.start_clean(false),
+            Action::ToggleWindow => {
+                pending = Some(if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                    Pending::Hide
+                } else {
+                    Pending::Show
+                });
+            }
+            Action::Clean => {
+                if self.start_clean(false) {
+                    pending = Some(Pending::OpenDialog);
+                }
+            }
             Action::Settings => {
                 self.tab = Tab::Settings;
-                self.show_window();
+                pending = Some(Pending::Show);
             }
-            Action::Exit => unsafe {
-                DestroyWindow(self.hwnd);
-            },
+            Action::Exit => pending = Some(Pending::DestroyMain),
             Action::ToggleAuto => {
                 let value = !self.config.get_bool("AutoreductEnable", false);
                 self.config.set_bool("AutoreductEnable", value);
@@ -1258,34 +1307,74 @@ impl App {
 
         self.invalidate();
 
-        if let Some(tray) = self.tray.as_mut() {
+        if let Some(tray) = self.tray.as_ref() {
             tray.update(self.info.physical.percent.round() as i32, &tooltip(&self.info));
         }
+
+        pending
     }
 
     // ------------------------------------------------------------ 定时器
 
-    fn on_timer(&mut self, id: usize) {
+    fn on_timer(&mut self, id: usize) -> Option<Pending> {
         if id != TIMER_TICK {
-            return;
+            return None;
         }
 
         self.info = sys::query_memory();
-        self.check_autoclean();
+
+        let mut pending = None;
+
+        // 看门狗：清理长时间无响应时放弃本次清理，恢复可操作状态；迟到的结果按代次号丢弃
+        if self.cleaning {
+            if let Some(started) = self.clean_started {
+                if started.elapsed() >= CLEAN_ABANDON_TIMEOUT {
+                    self.cleaning = false;
+                    self.clean_started = None;
+                    self.clean_generation = self.clean_generation.wrapping_add(1);
+                    self.progress = 0.0;
+                    self.target = 0.0;
+                    self.dialog_done = false;
+                    self.done_at = None;
+
+                    let record = format!("[{}] 清理超时，已放弃本次清理", sys::local_timestamp());
+
+                    self.push_result(record);
+
+                    self.auto_suppressed_until = Some(Instant::now() + AUTO_SUPPRESS_AFTER_ABANDON);
+                    pending = Some(Pending::CloseDialog);
+                }
+            }
+        }
+
+        if pending.is_none() {
+            self.check_autoclean();
+        }
 
         let percent = self.info.physical.percent.round() as i32;
         let tip = tooltip(&self.info);
 
-        if let Some(tray) = self.tray.as_mut() {
+        if let Some(tray) = self.tray.as_ref() {
             tray.update(percent, &tip);
         }
 
         self.invalidate();
+
+        pending
     }
 
     fn check_autoclean(&mut self) {
         if !self.elevated || self.cleaning {
             return;
+        }
+
+        // 清理超时被放弃后先暂停自动清理，避免卡死时反复启动新线程
+        if let Some(until) = self.auto_suppressed_until {
+            if Instant::now() < until {
+                return;
+            }
+
+            self.auto_suppressed_until = None;
         }
 
         let elapsed = unix_now() - self.config.tolerance();
@@ -1304,9 +1393,10 @@ impl App {
 
     // ------------------------------------------------------------ 清理
 
-    fn start_clean(&mut self, auto: bool) {
+    /// 启动清理线程；返回是否需要弹出进度窗（手动清理需要）。
+    fn start_clean(&mut self, auto: bool) -> bool {
         if self.cleaning {
-            return;
+            return false;
         }
 
         let mask = if auto {
@@ -1322,16 +1412,16 @@ impl App {
         };
 
         self.cleaning = true;
+        self.clean_started = Some(Instant::now());
+        self.clean_generation = self.clean_generation.wrapping_add(1);
         self.progress = 0.0;
         self.target = 0.0;
         self.dialog_done = false;
         self.done_at = None;
 
-        if !auto {
-            self.open_dialog();
-        }
-
         let hwnd = self.hwnd as usize;
+        let result = self.clean_result.clone();
+        let generation = self.clean_generation;
 
         std::thread::spawn(move || {
             let before = sys::query_memory().physical.used;
@@ -1342,15 +1432,30 @@ impl App {
 
             let after = sys::query_memory().physical.used;
             let released = before.saturating_sub(after);
-            let data = Box::into_raw(Box::new((outcome, released)));
+
+            // 结果放在共享槽里，避免窗口先销毁时裸指针无人释放；
+            // 按代次号存放，超时放弃后的迟到结果不会被误当成新结果
+            if let Ok(mut slot) = result.lock() {
+                slot.push((generation, outcome, released));
+
+                while slot.len() > 8 {
+                    slot.remove(0);
+                }
+            }
 
             unsafe {
-                PostMessageW(hwnd as HWND, WM_CLEAN_DONE, 0, data as isize);
+                PostMessageW(hwnd as HWND, WM_CLEAN_DONE, 0, 0);
             }
         });
+
+        !auto
     }
 
     fn on_clean_step(&mut self, done: usize, total: isize) {
+        if !self.cleaning {
+            return;
+        }
+
         let total = total as f32;
         let percent = if total <= 0.0 {
             50.0
@@ -1361,25 +1466,39 @@ impl App {
         self.target = self.target.max(percent);
     }
 
-    fn on_clean_done(&mut self, lparam: isize) {
-        let data = unsafe { Box::from_raw(lparam as *mut (CleanOutcome, u64)) };
-        let (outcome, released) = *data;
+    fn on_clean_done(&mut self) {
+        let generation = self.clean_generation;
+        let data = self.clean_result.lock().ok().and_then(|mut slot| {
+            let index = slot.iter().position(|entry| entry.0 == generation)?;
+
+            Some(slot.remove(index))
+        });
+
+        let Some((_, outcome, released)) = data else {
+            return;
+        };
 
         self.cleaning = false;
+        self.clean_started = None;
+        self.auto_suppressed_until = None;
         self.info = sys::query_memory();
         self.config.set_tolerance(unix_now());
 
         let failures = outcome.failures();
+        let timestamp = sys::local_timestamp();
 
-        self.status = if failures.is_empty() {
-            format!("清理完成，释放 {}", sys::format_bytes(released))
+        let record = if failures.is_empty() {
+            format!("[{}] 释放 {}", timestamp, sys::format_bytes(released))
         } else {
             format!(
-                "清理完成，释放 {}（{} 个区域失败）",
+                "[{}] 释放 {}（{} 个区域失败）",
+                timestamp,
                 sys::format_bytes(released),
                 failures.len()
             )
         };
+
+        self.push_result(record);
 
         self.target = 100.0;
         self.dialog_done = true;
@@ -1387,67 +1506,28 @@ impl App {
         self.invalidate();
     }
 
-    fn open_dialog(&mut self) {
-        if !self.dialog_hwnd.is_null() {
-            return;
+    /// 追加一条清理记录，只保留最近 5 条。
+    fn push_result(&mut self, record: String) {
+        self.results.push(record);
+
+        if self.results.len() > 5 {
+            self.results.remove(0);
+        }
+    }
+
+    fn on_dialog_timer(&mut self) -> bool {
+        if self.dialog_hwnd.is_null() {
+            return false;
         }
 
-        let width = self.s(200.0);
-        let height = self.s(200.0);
-        let (x, y) = centered_position(width, height);
-
-        unsafe {
-            let class = wide(CLASS_DIALOG);
-            let title = wide(APP_TITLE);
-            let instance = GetModuleHandleW(std::ptr::null());
-
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                class.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP,
-                x,
-                y,
-                width,
-                height,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                instance,
-                std::ptr::null_mut(),
-            );
-
-            if hwnd.is_null() {
-                return;
+        // 看门狗：清理线程长时间不返回时关闭弹窗，避免置顶遮罩永久停留；
+        // 清理状态本身由 1 秒定时器在 CLEAN_ABANDON_TIMEOUT 后复位。
+        if self.cleaning {
+            if let Some(started) = self.clean_started {
+                if started.elapsed() >= CLEAN_TIMEOUT {
+                    return true;
+                }
             }
-
-            self.dialog_hwnd = hwnd;
-
-            // 开启系统模糊，透过 35% 半透明的窗口内容看到毛玻璃背景
-            let _ = sys::prepare_glass(hwnd);
-
-            ShowWindow(hwnd, SW_SHOW);
-            SetTimer(hwnd, TIMER_DIALOG, 16, std::ptr::null());
-
-            self.paint_dialog();
-        }
-    }
-
-    fn close_dialog(&mut self) {
-        if self.dialog_hwnd.is_null() {
-            return;
-        }
-
-        unsafe {
-            KillTimer(self.dialog_hwnd, TIMER_DIALOG);
-            DestroyWindow(self.dialog_hwnd);
-        }
-
-        self.dialog_hwnd = std::ptr::null_mut();
-    }
-
-    fn on_dialog_timer(&mut self) {
-        if self.dialog_hwnd.is_null() {
-            return;
         }
 
         if self.progress < self.target {
@@ -1463,26 +1543,98 @@ impl App {
 
         if let Some(done_at) = self.done_at {
             if done_at.elapsed() >= DIALOG_HOLD {
-                self.close_dialog();
-
-                return;
+                return true;
             }
         }
 
         self.paint_dialog();
+
+        false
     }
 
     fn on_destroy(&mut self) {
-        if let Some(tray) = self.tray.as_mut() {
-            tray.remove();
+        if let Some(tray) = self.tray.as_ref() {
+            tray.shutdown();
         }
-
-        self.close_dialog();
 
         unsafe {
             KillTimer(self.hwnd, TIMER_TICK);
             PostQuitMessage(0);
         }
+    }
+}
+
+/// 打开清理进度窗。会派发消息的调用都放在不再持有 `App` 借用之后。
+unsafe fn open_dialog() {
+    unsafe {
+    let Some(size) = with_app(|app| {
+        if !app.dialog_hwnd.is_null() {
+            return None;
+        }
+
+        Some((app.s(200.0), app.s(200.0)))
+    })
+    .flatten()
+    else {
+        return;
+    };
+
+    let (width, height) = size;
+    let (x, y) = centered_position(width, height);
+    let class = wide(CLASS_DIALOG);
+    let title = wide(APP_TITLE);
+    let instance = GetModuleHandleW(std::ptr::null());
+
+    let hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        class.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        instance,
+        std::ptr::null_mut(),
+    );
+
+    if hwnd.is_null() {
+        return;
+    }
+
+    with_app(|app| app.dialog_hwnd = hwnd);
+
+    // 开启系统模糊，透过 35% 半透明的窗口内容看到毛玻璃背景
+    let _ = sys::prepare_glass(hwnd);
+
+    ShowWindow(hwnd, SW_SHOW);
+    SetTimer(hwnd, TIMER_DIALOG, 16, std::ptr::null());
+
+    with_app(|app| app.paint_dialog());
+    }
+}
+
+/// 关闭清理进度窗。`DestroyWindow` 会同步派发 `WM_DESTROY`，必须在不持有借用时调用。
+unsafe fn close_dialog() {
+    unsafe {
+    let Some(dialog) = with_app(|app| {
+        let dialog = app.dialog_hwnd;
+
+        app.dialog_hwnd = std::ptr::null_mut();
+
+        dialog
+    }) else {
+        return;
+    };
+
+    if dialog.is_null() {
+        return;
+    }
+
+    KillTimer(dialog, TIMER_DIALOG);
+    DestroyWindow(dialog);
     }
 }
 
@@ -1787,84 +1939,224 @@ fn centered_position(width: i32, height: i32) -> (i32, i32) {
 
 // ---------------------------------------------------------------- 窗口过程
 
-static mut APP: *mut App = std::ptr::null_mut();
+/// 全局状态只用 RefCell 访问：窗口过程每次消息短暂借用，且**绝不跨会派发消息的 API**
+/// （ShowWindow / SendMessage / SetCapture / TrackPopupMenu / CreateWindowExW / DestroyWindow …）
+/// 持有借用，避免嵌套消息再次构造 `&mut App` 造成别名 UB。
+static mut APP: *const RefCell<App> = std::ptr::null();
+
+unsafe fn app_cell() -> Option<&'static RefCell<App>> {
+    unsafe {
+        if APP.is_null() {
+            None
+        } else {
+            Some(&*APP)
+        }
+    }
+}
+
+/// 借用 App 执行一段不派发消息的逻辑；借用冲突时返回 None（正常路径不应发生）。
+unsafe fn with_app<R>(handler: impl FnOnce(&mut App) -> R) -> Option<R> {
+    unsafe {
+        let cell = app_cell()?;
+        let mut app = cell.try_borrow_mut().ok()?;
+
+        Some(handler(&mut app))
+    }
+}
+
+unsafe fn execute(hwnd: HWND, pending: Pending) {
+    unsafe {
+        match pending {
+            Pending::Show => show_window(hwnd),
+            Pending::Hide => hide_window(hwnd),
+            Pending::Capture => {
+                SetCapture(hwnd);
+            }
+            Pending::ReleaseCapture => {
+                ReleaseCapture();
+            }
+            Pending::CaptionDrag => {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            }
+            Pending::OpenDialog => open_dialog(),
+            Pending::CloseDialog => close_dialog(),
+            Pending::DestroyMain => {
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+unsafe fn show_window(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+
+        // 前台锁会让 SetForegroundWindow 失效，先切一次 topmost 强制提到最前
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        SetForegroundWindow(hwnd);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+unsafe fn hide_window(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+unsafe fn handle_tray(hwnd: HWND, lparam: isize) {
+    unsafe {
+        let Some(cmd) = with_app(|app| app.classify_tray(lparam)).flatten() else {
+            return;
+        };
+
+        match cmd {
+            TrayCmd::Show => execute(hwnd, Pending::Show),
+            TrayCmd::Menu => {
+                let Some(menu) = with_app(|app| Tray::build_menu(&app.config, app.autorun)) else {
+                    return;
+                };
+
+                if let Some(action) = Tray::track_menu(hwnd, menu) {
+                    if let Some(pending) = with_app(|app| app.handle_action(action)).flatten() {
+                        execute(hwnd, pending);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 借用冲突时也要消费 WM_PAINT，避免更新区域残留导致重绘风暴。
+unsafe fn drain_paint(hwnd: HWND) {
+    unsafe {
+        let mut paint = PaintStruct::default();
+
+        BeginPaint(hwnd, &mut paint);
+        EndPaint(hwnd, &paint);
+    }
+}
 
 unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe {
-        if message == WM_NCCREATE {
-            let create = &*(lparam as *const CreateStructW);
-
-            if !create.create_params.is_null() {
-                APP = create.create_params as *mut App;
-            }
-
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-
-        if APP.is_null() {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-
-        let app = &mut *APP;
-
         match message {
             WM_PAINT => {
-                app.paint_main();
+                if with_app(|app| app.paint_main()).is_none() {
+                    drain_paint(hwnd);
+                }
+
                 0
             }
             WM_ERASEBKGND => 1,
             WM_TIMER => {
-                app.on_timer(wparam);
-                0
-            }
-            WM_MOUSEMOVE => {
-                app.on_mouse_move(point_x(lparam), point_y(lparam));
-                0
-            }
-            WM_LBUTTONDOWN => {
-                app.on_lbutton_down(point_x(lparam), point_y(lparam));
-                0
-            }
-            WM_LBUTTONUP => {
-                app.on_lbutton_up(point_x(lparam), point_y(lparam));
-                0
-            }
-            WM_MOUSEWHEEL => {
-                app.on_mouse_wheel(wparam);
-                0
-            }
-            WM_CAPTURECHANGED => {
-                if app.active_slider.take().is_some() {
-                    app.invalidate();
+                if let Some(pending) = with_app(|app| app.on_timer(wparam)).flatten() {
+                    execute(hwnd, pending);
                 }
 
                 0
             }
-            WM_SETCURSOR => {
-                if app.on_set_cursor(lparam) {
-                    1
-                } else {
-                    DefWindowProcW(hwnd, message, wparam, lparam)
-                }
+            WM_MOUSEMOVE => {
+                with_app(|app| app.on_mouse_move(point_x(lparam), point_y(lparam)));
+
+                0
             }
+            WM_LBUTTONDOWN => {
+                let pending =
+                    with_app(|app| app.on_lbutton_down(point_x(lparam), point_y(lparam))).flatten();
+
+                if let Some(pending) = pending {
+                    execute(hwnd, pending);
+                }
+
+                0
+            }
+            WM_LBUTTONUP => {
+                let pending =
+                    with_app(|app| app.on_lbutton_up(point_x(lparam), point_y(lparam))).flatten();
+
+                if let Some(pending) = pending {
+                    execute(hwnd, pending);
+                }
+
+                0
+            }
+            WM_MOUSEWHEEL => {
+                with_app(|app| app.on_mouse_wheel(wparam));
+
+                0
+            }
+            WM_CAPTURECHANGED => {
+                with_app(|app| {
+                    if app.active_slider.take().is_some() {
+                        app.invalidate();
+                    }
+                });
+
+                0
+            }
+            WM_SETCURSOR => match with_app(|app| app.on_set_cursor(lparam)) {
+                Some(true) => 1,
+                _ => DefWindowProcW(hwnd, message, wparam, lparam),
+            },
             WM_CLOSE => {
-                app.hide_window();
+                execute(hwnd, Pending::Hide);
+
                 0
             }
             WM_DESTROY => {
-                app.on_destroy();
+                with_app(|app| app.on_destroy());
+                close_dialog();
+
+                0
+            }
+            WM_DPICHANGED => {
+                let suggested = with_app(|app| app.on_dpi_changed(wparam, lparam)).flatten();
+
+                if let Some(suggested) = suggested {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.width(),
+                        suggested.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+
                 0
             }
             WM_TRAY => {
-                app.on_tray(lparam);
+                handle_tray(hwnd, lparam);
+
                 0
             }
             WM_CLEAN_STEP => {
-                app.on_clean_step(wparam, lparam);
+                with_app(|app| app.on_clean_step(wparam, lparam));
+
                 0
             }
             WM_CLEAN_DONE => {
-                app.on_clean_done(lparam);
+                with_app(|app| app.on_clean_done());
+
                 0
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -1874,20 +2166,20 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, wparam: usize, lpa
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe {
-        if APP.is_null() {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-
-        let app = &mut *APP;
-
         match message {
             WM_PAINT => {
-                app.validate_dialog(hwnd);
+                if with_app(|app| app.validate_dialog(hwnd)).is_none() {
+                    drain_paint(hwnd);
+                }
+
                 0
             }
             WM_ERASEBKGND => 1,
             WM_TIMER => {
-                app.on_dialog_timer();
+                if with_app(|app| app.on_dialog_timer()) == Some(true) {
+                    close_dialog();
+                }
+
                 0
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -1962,13 +2254,15 @@ pub fn run() -> i32 {
             return 1;
         }
 
-        let app = Box::into_raw(Box::new(App::new()));
+        let app = Box::into_raw(Box::new(RefCell::new(App::new())));
         let scale = GetDpiForSystem() as f32 / 96.0;
         let width = (250.0 * scale).round() as i32;
         let height = (400.0 * scale).round() as i32;
         let (x, y) = centered_position(width, height);
         let class = wide(CLASS_MAIN);
         let title = wide(APP_TITLE);
+
+        APP = app;
 
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
@@ -1982,24 +2276,36 @@ pub fn run() -> i32 {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             instance,
-            app as *mut c_void,
+            std::ptr::null_mut(),
         );
 
         if hwnd.is_null() {
+            APP = std::ptr::null();
+            drop(Box::from_raw(app));
+
             return 1;
         }
 
-        let app_ref = &mut *app;
+        // 深色 + 圆角 + 去描边；系统不支持亚克力时同样不影响绘制。
+        let _ = sys::prepare_window(hwnd, true);
 
-        app_ref.hwnd = hwnd;
+        let show = {
+            let mut app_ref = (*app).borrow_mut();
 
-        let dpi = GetDpiForWindow(hwnd);
+            app_ref.hwnd = hwnd;
 
-        if dpi > 0 {
-            app_ref.scale = dpi as f32 / 96.0;
+            let dpi = GetDpiForWindow(hwnd);
+
+            if dpi > 0 {
+                app_ref.scale = dpi as f32 / 96.0;
+            }
+
+            app_ref.setup()
+        };
+
+        if show {
+            show_window(hwnd);
         }
-
-        app_ref.setup();
 
         let mut message = Msg::default();
 

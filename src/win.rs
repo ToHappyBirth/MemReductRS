@@ -256,6 +256,8 @@ pub const HWND_NOTOPMOST: isize = -2;
 
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOZORDER: u32 = 0x0004;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_SHOWWINDOW: u32 = 0x0040;
 
 pub const ULW_ALPHA: u32 = 0x0000_0002;
@@ -287,6 +289,7 @@ pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_APP: u32 = 0x8000;
 

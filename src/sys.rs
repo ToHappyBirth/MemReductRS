@@ -19,8 +19,10 @@ pub const MASK_REGISTRY_CACHE: u8 = 0x40;
 pub const MASK_MODIFIED_FILE_CACHE: u8 = 0x80;
 
 pub const MASK_ALL: u8 = 0xFF;
+/// 默认不包含「已修改文件缓存」：它会对每个卷执行 FlushFileBuffers，
+/// 慢速磁盘或可移动介质上会让清理明显变慢，需要时可在设置里手动勾选。
 pub const MASK_DEFAULT: u8 =
-    MASK_WORKINGSET | MASK_SYSTEM_FILE_CACHE | MASK_STANDBY_PRIORITY0 | MASK_COMBINE_LISTS | MASK_REGISTRY_CACHE | MASK_MODIFIED_FILE_CACHE;
+    MASK_WORKINGSET | MASK_SYSTEM_FILE_CACHE | MASK_STANDBY_PRIORITY0 | MASK_COMBINE_LISTS | MASK_REGISTRY_CACHE;
 /// 可能让系统短暂卡顿的两项，自动清理默认排除。
 pub const MASK_FREEZES: u8 = MASK_STANDBY_LIST | MASK_MODIFIED_LIST;
 
@@ -79,6 +81,19 @@ struct SystemInfo {
     allocation_granularity: u32,
     processor_level: u16,
     processor_revision: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SystemTimeInfo {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
 }
 
 #[repr(C)]
@@ -192,8 +207,8 @@ const HKEY_CURRENT_USER: usize = 0x8000_0001;
 const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
-const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -225,6 +240,7 @@ unsafe extern "system" {
     fn FindNextVolumeW(handle: *mut c_void, name: *mut u16, size: u32) -> i32;
     fn FindVolumeClose(handle: *mut c_void) -> i32;
     fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    fn GetLocalTime(time: *mut SystemTimeInfo);
     fn GetSystemInfo(info: *mut SystemInfo);
     fn CreateFileW(
         name: *const u16,
@@ -836,7 +852,8 @@ fn enable_privilege(name: &str) -> bool {
             0,
             null_mut(),
             null_mut(),
-        ) != 0;
+        ) != 0
+            && GetLastError() != ERROR_NOT_ALL_ASSIGNED;
 
         CloseHandle(token);
 
@@ -922,12 +939,30 @@ pub fn autorun_enabled() -> bool {
         let name = wide(RUN_VALUE);
         let mut kind = 0u32;
         let mut size = 0u32;
+        let mut matches = false;
 
-        let result = RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, null_mut(), &mut size);
+        if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, null_mut(), &mut size) == 0 && size >= 2 {
+            let mut data = vec![0u8; size as usize];
+
+            if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, data.as_mut_ptr(), &mut size) == 0 {
+                let stored: Vec<u16> = data
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .take_while(|unit| *unit != 0)
+                    .collect();
+
+                if let Ok(executable) = std::env::current_exe() {
+                    let expected = wide(&format!("\"{}\"", executable.to_string_lossy()));
+
+                    // 只认当前 exe 路径，程序移动后不再误报为已启用
+                    matches = stored.as_slice() == &expected[..expected.len() - 1];
+                }
+            }
+        }
 
         RegCloseKey(key);
 
-        result != ERROR_FILE_NOT_FOUND && result == 0
+        matches
     }
 }
 
@@ -969,6 +1004,20 @@ pub fn message_box(text: &str, caption: &str, kind: u32) {
     unsafe {
         MessageBoxW(null_mut(), text_w.as_ptr(), caption_w.as_ptr(), kind | MB_TOPMOST);
     }
+}
+
+/// 本地时间，格式 `YYYY-MM-DD HH:MM`。
+pub fn local_timestamp() -> String {
+    let mut time = SystemTimeInfo::default();
+
+    unsafe {
+        GetLocalTime(&mut time);
+    }
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        time.year, time.month, time.day, time.hour, time.minute
+    )
 }
 
 pub fn format_bytes(bytes: u64) -> String {

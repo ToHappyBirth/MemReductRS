@@ -52,6 +52,13 @@ impl Config {
             text.push_str("\r\n");
         }
 
+        // 先写临时文件再替换，避免写到一半崩溃导致配置损坏
+        let temp = path.with_extension("tmp");
+
+        if std::fs::write(&temp, &text).is_ok() && std::fs::rename(&temp, path).is_ok() {
+            return;
+        }
+
         let _ = std::fs::write(path, text);
     }
 

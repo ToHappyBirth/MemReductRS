@@ -1,6 +1,9 @@
 //! 托盘图标：GDI 绘制圆球数字图标（Shell_NotifyIconW）+ 原生右键菜单。
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::sys;
@@ -28,6 +31,81 @@ pub enum Action {
     ToggleRegion(u8),
 }
 
+/// 托盘刷新句柄：UI 只投递最新状态，真正的 Shell 调用在后台线程执行，
+/// 避免 Explorer 繁忙或被清理操作拖住时阻塞窗口消息循环。
+pub struct TrayHandle {
+    state: Arc<(Mutex<Option<(i32, String)>>, Condvar)>,
+    stop: Arc<AtomicBool>,
+}
+
+impl TrayHandle {
+    pub fn spawn(hwnd: HWND, tooltip: &str) -> Option<Self> {
+        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_state = state.clone();
+        let worker_stop = stop.clone();
+        let hwnd = hwnd as usize;
+        let initial = tooltip.to_string();
+
+        std::thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || worker(hwnd as HWND, initial, worker_state, worker_stop))
+            .ok()?;
+
+        Some(Self { state, stop })
+    }
+
+    /// 只覆盖“最新状态”，不排队，Explorer 卡住时也不会堆积。
+    pub fn update(&self, percent: i32, tooltip: &str) {
+        let (lock, cvar) = &*self.state;
+
+        if let Ok(mut slot) = lock.lock() {
+            *slot = Some((percent, tooltip.to_string()));
+        }
+
+        cvar.notify_one();
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.state.1.notify_all();
+    }
+}
+
+fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Option<(i32, String)>>, Condvar)>, stop: Arc<AtomicBool>) {
+    let Some(mut tray) = Tray::new(hwnd, &initial) else {
+        return;
+    };
+
+    let (lock, cvar) = &*state;
+
+    loop {
+        let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+        loop {
+            if stop.load(Ordering::Acquire) {
+                drop(slot);
+                tray.remove();
+
+                return;
+            }
+
+            if let Some((percent, tooltip)) = slot.take() {
+                drop(slot);
+                tray.update(percent, &tooltip);
+                slot = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+                continue;
+            }
+
+            slot = match cvar.wait_timeout(slot, Duration::from_millis(500)) {
+                Ok((guard, _)) => guard,
+                Err(error) => error.into_inner().0,
+            };
+        }
+    }
+}
+
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
@@ -52,12 +130,18 @@ impl Tray {
 
         tray.added = tray.add(tooltip);
 
-        if tray.added {
-            let mut data = tray.data();
-            data.version = 4;
+        if !tray.added {
             unsafe {
-                Shell_NotifyIconW(NIM_SETVERSION, &data);
+                DestroyIcon(icon);
             }
+
+            return None;
+        }
+
+        let mut data = tray.data();
+        data.version = 4;
+        unsafe {
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
 
         Some(tray)
@@ -92,16 +176,13 @@ impl Tray {
 
         let percent = percent.clamp(0, 100);
         let mut data = self.data();
-        let mut stale: HICON = std::ptr::null_mut();
+        let mut fresh: HICON = std::ptr::null_mut();
 
         if percent != self.last_percent {
             let icon = create_icon(percent);
 
             if !icon.is_null() {
-                stale = self.icon;
-                self.icon = icon;
-                self.last_percent = percent;
-
+                fresh = icon;
                 data.icon = icon;
             }
         }
@@ -110,10 +191,24 @@ impl Tray {
 
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
 
-        // 系统切换到新图标后才能释放旧图标，否则托盘会短暂显示空图标
-        if ok && !stale.is_null() {
-            unsafe {
-                DestroyIcon(stale);
+        if !fresh.is_null() {
+            if ok {
+                let stale = self.icon;
+
+                self.icon = fresh;
+                self.last_percent = percent;
+
+                // 系统切换到新图标后才能释放旧图标，否则托盘会短暂显示空图标
+                if !stale.is_null() {
+                    unsafe {
+                        DestroyIcon(stale);
+                    }
+                }
+            } else {
+                // 更新失败时保留旧图标，避免泄漏也不会出现空白
+                unsafe {
+                    DestroyIcon(fresh);
+                }
             }
         }
     }
@@ -138,13 +233,13 @@ impl Tray {
         }
     }
 
-    /// 弹出右键菜单，返回被选中的动作。
-    pub fn show_menu(&mut self, config: &Config, autorun: bool) -> Option<Action> {
+    /// 构建右键菜单（不弹窗，不派发消息）。失败时返回空句柄。
+    pub fn build_menu(config: &Config, autorun: bool) -> HMENU {
         unsafe {
             let menu = CreatePopupMenu();
 
             if menu.is_null() {
-                return None;
+                return menu;
             }
 
             let regions = CreatePopupMenu();
@@ -193,10 +288,17 @@ impl Tray {
             append(menu, MF_STRING, ID_SETTINGS, "设置…");
             append(menu, MF_STRING, ID_EXIT, "退出");
 
+            menu
+        }
+    }
+
+    /// 弹出菜单并返回选中的动作。必须在调用方不持有 `App` 借用时执行。
+    pub fn track_menu(hwnd: HWND, menu: HMENU) -> Option<Action> {
+        unsafe {
             let mut point = Point::default();
 
             GetCursorPos(&mut point);
-            SetForegroundWindow(self.hwnd);
+            SetForegroundWindow(hwnd);
 
             let command = TrackPopupMenu(
                 menu,
@@ -204,12 +306,12 @@ impl Tray {
                 point.x,
                 point.y,
                 0,
-                self.hwnd,
+                hwnd,
                 std::ptr::null(),
             );
 
             DestroyMenu(menu);
-            PostMessageW(self.hwnd, WM_NULL, 0, 0);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
 
             match command as usize {
                 ID_TOGGLE => Some(Action::ToggleWindow),
