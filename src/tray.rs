@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::sys;
@@ -50,6 +50,8 @@ struct Shared {
     tooltip: String,
     animating: bool,
     dirty: bool,
+    /// Explorer 重建任务栏后托盘图标会消失，需要重新添加。
+    recreate: bool,
 }
 
 impl TrayHandle {
@@ -60,6 +62,7 @@ impl TrayHandle {
                 tooltip: tooltip.to_string(),
                 animating: false,
                 dirty: false,
+                recreate: false,
             }),
             Condvar::new(),
         ));
@@ -67,11 +70,10 @@ impl TrayHandle {
         let worker_state = state.clone();
         let worker_stop = stop.clone();
         let hwnd = hwnd as usize;
-        let initial = tooltip.to_string();
 
         std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || worker(hwnd as HWND, initial, worker_state, worker_stop))
+            .spawn(move || worker(hwnd as HWND, worker_state, worker_stop))
             .ok()?;
 
         Some(Self { state, stop })
@@ -105,18 +107,29 @@ impl TrayHandle {
         cvar.notify_one();
     }
 
+    /// 通知托盘线程重新添加图标：Explorer 重启后系统会广播 TaskbarCreated。
+    pub fn recreate(&self) {
+        let (lock, cvar) = &*self.state;
+
+        if let Ok(mut shared) = lock.lock() {
+            shared.recreate = true;
+            shared.dirty = true;
+        }
+
+        cvar.notify_one();
+    }
+
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.state.1.notify_all();
     }
 }
 
-fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Shared>, Condvar)>, stop: Arc<AtomicBool>) {
-    let Some(mut tray) = Tray::new(hwnd, &initial) else {
-        return;
-    };
-
+fn worker(hwnd: HWND, state: Arc<(Mutex<Shared>, Condvar)>, stop: Arc<AtomicBool>) {
     let (lock, cvar) = &*state;
+    // 随登录自启动时任务栏可能还没就绪，`Tray::new` 会失败；此时保持每秒重试。
+    let mut tray: Option<Tray> = None;
+    let mut next_attempt = Instant::now();
     let mut phase: u32 = 0;
     let mut was_animating = false;
 
@@ -125,9 +138,28 @@ fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Shared>, Condvar)>, sto
 
         if stop.load(Ordering::Acquire) {
             drop(guard);
-            tray.remove();
+
+            if let Some(tray) = tray.as_mut() {
+                tray.remove();
+            }
 
             return;
+        }
+
+        if guard.recreate {
+            guard.recreate = false;
+
+            if let Some(tray) = tray.as_mut() {
+                tray.remove();
+            }
+
+            tray = None;
+            next_attempt = Instant::now();
+        }
+
+        if tray.is_none() && Instant::now() >= next_attempt {
+            tray = Tray::new(hwnd, &guard.tooltip);
+            next_attempt = Instant::now() + Duration::from_secs(1);
         }
 
         let dirty = guard.dirty;
@@ -146,15 +178,26 @@ fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Shared>, Condvar)>, sto
         guard.dirty = false;
         drop(guard);
 
-        if animating {
-            // 动画开始时从第一帧起播；期间收到占用率更新不打断旋转
-            phase = if was_animating { (phase + 1) % ANIM_FRAMES } else { 0 };
+        if let Some(current) = tray.as_mut() {
+            if animating {
+                // 动画开始时从第一帧起播；期间收到占用率更新不打断旋转
+                phase = if was_animating { (phase + 1) % ANIM_FRAMES } else { 0 };
 
-            tray.update(percent, &tooltip, Some(phase));
-        } else {
-            phase = 0;
+                current.update(percent, &tooltip, Some(phase));
+            } else {
+                phase = 0;
 
-            tray.update(percent, &tooltip, None);
+                current.update(percent, &tooltip, None);
+            }
+        }
+
+        // 图标在系统里丢了（例如 Explorer 刚重启）就丢掉旧句柄重新添加
+        if tray.as_ref().is_some_and(|current| !current.is_added()) {
+            if let Some(mut stale) = tray.take() {
+                stale.remove();
+            }
+
+            next_attempt = Instant::now();
         }
 
         was_animating = animating;
@@ -252,6 +295,11 @@ impl Tray {
 
         let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
 
+        if !ok {
+            // 图标已经不在托盘里（Explorer 刚重启时会这样），交给工作线程重新添加
+            self.added = false;
+        }
+
         if !fresh.is_null() {
             if ok {
                 let stale = self.icon;
@@ -273,6 +321,11 @@ impl Tray {
                 }
             }
         }
+    }
+
+    /// 图标当前是否已经挂在托盘里。
+    pub fn is_added(&self) -> bool {
+        self.added
     }
 
     pub fn remove(&mut self) {

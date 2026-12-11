@@ -29,7 +29,10 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 
 /// 主程序连接的管道名。
-const PIPE_NAME: &str = "\\\\.\\pipe\\MemReductRSTap";
+///
+/// 带版本后缀：Explorer 里可能同时残留多个版本的注入模块，管道名相同会让
+/// 旧模块抢走连接，命令就传不到新会话。改动注入逻辑时同步升级后缀。
+const PIPE_NAME: &str = "\\\\.\\pipe\\MemReductRSTap4";
 
 // ---------------------------------------------------------------- GUID
 
@@ -124,7 +127,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
     fn GetModuleFileNameW(module: *mut c_void, buffer: *mut u16, size: u32) -> u32;
-    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
     fn Sleep(milliseconds: u32);
@@ -160,7 +163,6 @@ unsafe extern "system" {
     fn CoCreateFreeThreadedMarshaler(outer: *mut c_void, marshaler: *mut *mut c_void) -> HRESULT;
 }
 
-const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
 const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -168,6 +170,17 @@ const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
 const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
 const PIPE_WAIT: u32 = 0x0000_0000;
 const ERROR_PIPE_CONNECTED: u32 = 0x0000_0217;
+/// 每次尝试后等会话就绪的步数与步长（100ms × 5 = 0.5 秒）。
+const CONFIRM_STEPS: u32 = 5;
+const CONFIRM_INTERVAL_MS: u32 = 100;
+const RETRY_INTERVAL_MS: u32 = 400;
+/// 本模块最多尝试几次。
+///
+/// 早期注入失败过的模块不会再成功，主程序会换一代新副本重试；
+/// 这里只做短时间的兜底，避免留下一直在重试的僵尸线程。
+const MAX_ATTEMPTS: u32 = 6;
+/// 等 Explorer 自己加载 XAML 的轮询间隔。
+const XAML_WAIT_MS: u32 = 200;
 const COINIT_MULTITHREADED: u32 = 0;
 
 /// 工作线程没有公寓时，跨公寓调用可能被卡住，这里显式进入 MTA。
@@ -326,6 +339,11 @@ static DISPATCHER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 /// 用户要求的状态：true 表示任务栏透明。
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// 诊断会话是否真的建立（引擎回调过 SetSite）。
+///
+/// `InitializeXamlDiagnosticsEx` 在 XAML 还没起来时会安静地返回 S_OK 却不做事，
+/// 因此启动阶段不能只看返回值，要等这个标志。
+static SESSION_READY: AtomicBool = AtomicBool::new(false);
 /// 找到的 Fill 属性索引（所有 Rectangle 共用），0 表示尚未解析。
 static FILL_INDEX: AtomicU32 = AtomicU32::new(0);
 /// 透明画刷的实例句柄。
@@ -849,8 +867,10 @@ unsafe extern "system" fn pipe_thread(_param: *mut c_void) -> u32 {
         );
 
         if pipe.is_null() || pipe as isize == -1 {
-            // 已有同名实例（例如旧会话仍在运行），本会话不再提供命令通道
-            return 0;
+            // 同名实例暂时被占用（同版本的旧模块），稍后重试，不要直接退出
+            Sleep(1000);
+
+            continue;
         }
 
         // 客户端可能在 ConnectNamedPipe 之前就已经连上，此时函数返回 0 并给出
@@ -1112,6 +1132,11 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, site: *mut c_void) -> 
         return S_OK;
     }
 
+    // 多次重试可能换来多个迟到的回调，只接受第一个真正可用的会话
+    if !VTS3.load(Ordering::Acquire).is_null() {
+        return S_OK;
+    }
+
     let unknown = *(site as *const *const IUnknownVtbl);
     let mut vts3: *mut c_void = ptr::null_mut();
 
@@ -1120,6 +1145,7 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, site: *mut c_void) -> 
     }
 
     VTS3.store(vts3, Ordering::Release);
+    SESSION_READY.store(true, Ordering::Release);
 
     // 诊断接口：用于把句柄还原成对象、重新注册对象
     let mut diag: *mut c_void = ptr::null_mut();
@@ -1296,7 +1322,11 @@ fn self_path() -> Option<String> {
     }
 }
 
-/// 与 XAML 诊断引擎建立会话；失败时短暂重试（任务栏 XAML 可能尚未就绪）。
+/// 与 XAML 诊断引擎建立会话。
+///
+/// 引擎在 XAML 还没就绪时会安静地返回 S_OK 却不真正建立会话，所以每次调用之后都要
+/// 等 `SetSite` 回调把会话标记为可用，没等到就换个端点名再试。这里不设次数上限：
+/// 程序随登录自启动时可能远早于任务栏初始化，必须一直等到建好会话为止。
 unsafe extern "system" fn bootstrap(_param: *mut c_void) -> u32 {
     init_com();
 
@@ -1305,15 +1335,18 @@ unsafe extern "system" fn bootstrap(_param: *mut c_void) -> u32 {
         return 1;
     };
 
-    let xaml = LoadLibraryExW(
-        wide("Windows.UI.Xaml.dll").as_ptr(),
-        ptr::null_mut(),
-        LOAD_LIBRARY_SEARCH_SYSTEM32,
-    );
+    // XAML 必须由 Explorer 自己加载：这里若主动 LoadLibrary，会把 XAML 提前初始化，
+    // 诊断引擎之后再也接不上真正的 XAML 核心（登录早期注入时表现为永远没有会话）。
+    let xaml_name = wide("Windows.UI.Xaml.dll");
+    let xaml = loop {
+        let module = GetModuleHandleW(xaml_name.as_ptr());
 
-    if xaml.is_null() {
-        return 2;
-    }
+        if !module.is_null() {
+            break module;
+        }
+
+        Sleep(XAML_WAIT_MS);
+    };
 
     let address = GetProcAddress(xaml, c"InitializeXamlDiagnosticsEx".to_bytes_with_nul().as_ptr());
 
@@ -1330,24 +1363,31 @@ unsafe extern "system" fn bootstrap(_param: *mut c_void) -> u32 {
         let path = dll_wide.clone();
 
         // 同一线程重复调用会直接返回 S_OK 而不再初始化，因此每次重试换一个线程
-        let hr = match std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name(format!("tap-{attempts}"))
             .spawn(move || unsafe {
                 init_com();
 
                 initialize(endpoint.as_ptr(), pid, ptr::null(), path.as_ptr(), &CLSID_TAP, ptr::null())
-            }) {
-            Ok(handle) => handle.join().unwrap_or(-1),
-            Err(_) => -1,
-        };
+            })
+            .map(|handle| handle.join());
 
-        if hr >= 0 || attempts >= 40 {
-            return 0;
+        // 真正的成功标志是引擎回调了 SetSite
+        for _ in 0..CONFIRM_STEPS {
+            if SESSION_READY.load(Ordering::Acquire) {
+                return 0;
+            }
+
+            Sleep(CONFIRM_INTERVAL_MS);
         }
 
-        attempts += 1;
+        if attempts >= MAX_ATTEMPTS {
+            return 4;
+        }
 
-        Sleep(500);
+        attempts = attempts.saturating_add(1);
+
+        Sleep(RETRY_INTERVAL_MS);
     }
 }
 

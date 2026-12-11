@@ -18,12 +18,14 @@ use crate::sys;
 /// 由 build.rs 构建并内嵌的注入 DLL。
 const TAP_DLL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/memreduct_tap.dll"));
 
-/// 与 DLL 里的服务端名称保持一致。
-const PIPE_NAME: &str = "\\\\.\\pipe\\MemReductRSTap";
+/// 与 DLL 里的服务端名称保持一致（后缀随注入逻辑一起升级）。
+const PIPE_NAME: &str = "\\\\.\\pipe\\MemReductRSTap4";
 const TASKBAR_CLASS: &str = "Shell_TrayWnd";
 
 /// 失败后的重试间隔：Explorer 被拦截或诊断会话起不来时，不要每秒都尝试注入。
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+/// 最多换多少代模块副本。登录早期注入失败的模块不会恢复，只能靠换新文件重来。
+const MAX_GENERATIONS: u32 = 24;
 /// 管道连接重试：DLL 里的诊断会话要过一小会儿才会建好管道。
 const PIPE_ATTEMPTS: u32 = 6;
 const PIPE_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -89,12 +91,23 @@ unsafe extern "system" {
 struct State {
     /// 已注入的 Explorer 任务栏进程；0 表示当前还没有可用会话。
     pid: u32,
+    /// 下一次注入用第几代模块副本。同一路径加载过就不会再执行 DllMain，
+    /// 所以每次重试都要换一代。
+    generation: u32,
+    /// 当前进程里的会话是否已经建好（管道应答过）。
+    session: bool,
     /// 最近一次成功下发的状态；`None` 表示上次没送达，需要重试。
     applied: Option<bool>,
     last_attempt: Option<Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { pid: 0, applied: None, last_attempt: None });
+static STATE: Mutex<State> = Mutex::new(State {
+    pid: 0,
+    generation: 0,
+    session: false,
+    applied: None,
+    last_attempt: None,
+});
 
 /// Windows 11（22000 起）的任务栏由 XAML 绘制，只能靠注入修改。
 fn needs_injection() -> bool {
@@ -105,10 +118,12 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 取出内嵌 DLL 落盘，返回固定路径。
+/// 取出内嵌 DLL 落盘，返回本次要注入的文件路径。
 ///
-/// 文件名带内容哈希：升级后是新文件，不会被 Explorer 已加载的旧文件锁住。
-fn dll_path() -> Option<PathBuf> {
+/// 文件名带内容哈希和第几代：升级后是新文件，不会被 Explorer 已加载的旧文件锁住；
+/// 同一路径的模块一旦加载过，再 `LoadLibrary` 不会重新执行 DllMain，所以要换一代
+/// 才能重新建立诊断会话（登录早期注入失败后只能靠这个恢复）。
+fn dll_path(generation: u32) -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
     let directory = base.join("Mem Reduct RS");
 
@@ -121,7 +136,7 @@ fn dll_path() -> Option<PathBuf> {
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
 
-    let path = directory.join(format!("tap-{hash:016x}.dll"));
+    let path = directory.join(format!("tap-{hash:016x}-{generation}.dll"));
 
     if !path.is_file() {
         std::fs::write(&path, TAP_DLL).ok()?;
@@ -148,9 +163,10 @@ fn taskbar_pid() -> Option<u32> {
     }
 }
 
-/// 把 DLL 注入目标进程：远程 `LoadLibraryW`，DllMain 会自己起线程接上 XAML 诊断。
-fn inject(pid: u32) -> bool {
-    let Some(path) = dll_path() else {
+/// 把第 `generation` 代 DLL 注入目标进程：远程 `LoadLibraryW`，DllMain 会自己起线程
+/// 接上 XAML 诊断。
+fn inject(pid: u32, generation: u32) -> bool {
+    let Some(path) = dll_path(generation) else {
         return false;
     };
 
@@ -269,38 +285,54 @@ fn apply(state: &mut State, enabled: bool) {
 
     let Some(pid) = taskbar_pid() else {
         state.pid = 0;
+        state.session = false;
         state.applied = None;
 
         return;
     };
 
-    // Explorer 重启后是全新的 XAML 会话，必须重新注入
+    // Explorer 重启后是全新的 XAML 会话，模块代数也要从头算
     if pid != state.pid {
         state.pid = 0;
+        state.generation = 0;
+        state.session = false;
         state.applied = None;
+    }
 
-        if !inject(pid) {
+    // 会话已在，直接把命令送过去
+    if state.session && state.pid == pid {
+        if pipe_command(enabled) {
+            state.applied = Some(enabled);
+
             return;
         }
 
-        state.pid = pid;
+        // 管道断了：会话已失效，换一代重新注入
+        state.session = false;
+        state.applied = None;
     }
 
-    if pipe_command(enabled) {
-        state.applied = Some(enabled);
-
+    if state.generation >= MAX_GENERATIONS {
         return;
     }
 
-    // 管道连不上通常是会话没起来，注入一次再试
-    state.applied = None;
+    let generation = state.generation;
 
-    if inject(pid) {
-        state.pid = pid;
+    state.generation = generation + 1;
 
-        if pipe_command(enabled) {
-            state.applied = Some(enabled);
-        }
+    if !inject(pid, generation) {
+        return;
+    }
+
+    state.pid = pid;
+
+    if pipe_command(enabled) {
+        state.session = true;
+        state.applied = Some(enabled);
+    } else {
+        // 这一代模块没能建立会话（例如登录早期任务栏 XAML 还没就绪），
+        // 它以后也不会成功，下次重试会用新的一代。
+        state.applied = None;
     }
 }
 
@@ -345,7 +377,8 @@ pub fn shutdown() {
         return;
     };
 
-    if state.applied == Some(true) {
+    // 没有可用会话时不要为了恢复再去注入
+    if state.session && state.applied == Some(true) {
         apply(&mut state, false);
     }
 }

@@ -393,6 +393,7 @@ unsafe extern "system" {
     pub fn PostQuitMessage(code: i32);
     pub fn PostMessageW(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> i32;
     pub fn SendMessageW(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn RegisterWindowMessageW(name: *const u16) -> u32;
     pub fn SetTimer(hwnd: HWND, id: usize, elapse: u32, callback: *const c_void) -> usize;
     pub fn KillTimer(hwnd: HWND, id: usize) -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;

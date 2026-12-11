@@ -2210,8 +2210,28 @@ unsafe fn drain_paint(hwnd: HWND) {
     }
 }
 
+/// Explorer 重建任务栏时广播的消息编号，只注册一次。
+fn taskbar_created_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
 unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> isize {
     unsafe {
+        // Explorer 重启后会广播 TaskbarCreated，此时托盘图标已经丢失，需要重新挂上
+        let created = taskbar_created_message();
+
+        if created != 0 && message == created {
+            with_app(|app| {
+                if let Some(tray) = app.tray.as_ref() {
+                    tray.recreate();
+                }
+            });
+
+            return 0;
+        }
+
         match message {
             WM_PAINT => {
                 if with_app(|app| app.paint_main()).is_none() {
