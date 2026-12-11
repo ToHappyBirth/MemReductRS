@@ -20,6 +20,10 @@ const ID_SETTINGS: usize = 6;
 const ID_EXIT: usize = 7;
 const ID_REGION_BASE: usize = 100;
 
+/// 清理动画：帧数与帧间隔。
+const ANIM_FRAMES: u32 = 12;
+const ANIM_INTERVAL: Duration = Duration::from_millis(90);
+
 pub enum Action {
     ToggleWindow,
     Clean,
@@ -34,13 +38,29 @@ pub enum Action {
 /// 托盘刷新句柄：UI 只投递最新状态，真正的 Shell 调用在后台线程执行，
 /// 避免 Explorer 繁忙或被清理操作拖住时阻塞窗口消息循环。
 pub struct TrayHandle {
-    state: Arc<(Mutex<Option<(i32, String)>>, Condvar)>,
+    state: Arc<(Mutex<Shared>, Condvar)>,
     stop: Arc<AtomicBool>,
+}
+
+/// 托盘线程共享状态：只保留“最新值”，不排队。
+struct Shared {
+    percent: i32,
+    tooltip: String,
+    animating: bool,
+    dirty: bool,
 }
 
 impl TrayHandle {
     pub fn spawn(hwnd: HWND, tooltip: &str) -> Option<Self> {
-        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let state = Arc::new((
+            Mutex::new(Shared {
+                percent: 0,
+                tooltip: tooltip.to_string(),
+                animating: false,
+                dirty: false,
+            }),
+            Condvar::new(),
+        ));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_state = state.clone();
         let worker_stop = stop.clone();
@@ -59,8 +79,25 @@ impl TrayHandle {
     pub fn update(&self, percent: i32, tooltip: &str) {
         let (lock, cvar) = &*self.state;
 
-        if let Ok(mut slot) = lock.lock() {
-            *slot = Some((percent, tooltip.to_string()));
+        if let Ok(mut shared) = lock.lock() {
+            shared.percent = percent;
+            shared.tooltip.clear();
+            shared.tooltip.push_str(tooltip);
+            shared.dirty = true;
+        }
+
+        cvar.notify_one();
+    }
+
+    /// 清理期间让圆球播放旋转扫描动画；结束后恢复普通数字图标。
+    pub fn set_animating(&self, animating: bool) {
+        let (lock, cvar) = &*self.state;
+
+        if let Ok(mut shared) = lock.lock() {
+            if shared.animating != animating {
+                shared.animating = animating;
+                shared.dirty = true;
+            }
         }
 
         cvar.notify_one();
@@ -72,50 +109,71 @@ impl TrayHandle {
     }
 }
 
-fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Option<(i32, String)>>, Condvar)>, stop: Arc<AtomicBool>) {
+fn worker(hwnd: HWND, initial: String, state: Arc<(Mutex<Shared>, Condvar)>, stop: Arc<AtomicBool>) {
     let Some(mut tray) = Tray::new(hwnd, &initial) else {
         return;
     };
 
     let (lock, cvar) = &*state;
+    let mut phase: u32 = 0;
+    let mut was_animating = false;
 
     loop {
-        let mut slot = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
 
-        loop {
-            if stop.load(Ordering::Acquire) {
-                drop(slot);
-                tray.remove();
+        if stop.load(Ordering::Acquire) {
+            drop(guard);
+            tray.remove();
 
-                return;
-            }
-
-            if let Some((percent, tooltip)) = slot.take() {
-                drop(slot);
-                tray.update(percent, &tooltip);
-                slot = lock.lock().unwrap_or_else(|error| error.into_inner());
-
-                continue;
-            }
-
-            slot = match cvar.wait_timeout(slot, Duration::from_millis(500)) {
-                Ok((guard, _)) => guard,
-                Err(error) => error.into_inner().0,
-            };
+            return;
         }
+
+        let dirty = guard.dirty;
+        let animating = guard.animating;
+        let timeout = if animating { ANIM_INTERVAL } else { Duration::from_millis(500) };
+
+        if !dirty && !animating {
+            let _ = cvar.wait_timeout(guard, timeout);
+
+            continue;
+        }
+
+        let percent = guard.percent;
+        let tooltip = guard.tooltip.clone();
+
+        guard.dirty = false;
+        drop(guard);
+
+        if animating {
+            // 动画开始时从第一帧起播；期间收到占用率更新不打断旋转
+            phase = if was_animating { (phase + 1) % ANIM_FRAMES } else { 0 };
+
+            tray.update(percent, &tooltip, Some(phase));
+        } else {
+            phase = 0;
+
+            tray.update(percent, &tooltip, None);
+        }
+
+        was_animating = animating;
+
+        let guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+
+        let _ = cvar.wait_timeout(guard, timeout);
     }
 }
 
 pub struct Tray {
     hwnd: HWND,
     icon: HICON,
-    last_percent: i32,
+    percent: i32,
+    phase: Option<u32>,
     added: bool,
 }
 
 impl Tray {
     pub fn new(hwnd: HWND, tooltip: &str) -> Option<Self> {
-        let icon = create_icon(0);
+        let icon = create_icon(0, None);
 
         if icon.is_null() {
             return None;
@@ -124,7 +182,8 @@ impl Tray {
         let mut tray = Self {
             hwnd,
             icon,
-            last_percent: 0,
+            percent: 0,
+            phase: None,
             added: false,
         };
 
@@ -168,8 +227,8 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 }
     }
 
-    /// 更新数字图标与提示文字。
-    pub fn update(&mut self, percent: i32, tooltip: &str) {
+    /// 更新数字图标与提示文字。`phase` 为 `Some` 时绘制清理动画的当前帧。
+    pub fn update(&mut self, percent: i32, tooltip: &str, phase: Option<u32>) {
         if !self.added {
             return;
         }
@@ -178,8 +237,8 @@ impl Tray {
         let mut data = self.data();
         let mut fresh: HICON = std::ptr::null_mut();
 
-        if percent != self.last_percent {
-            let icon = create_icon(percent);
+        if percent != self.percent || phase != self.phase {
+            let icon = create_icon(percent, phase);
 
             if !icon.is_null() {
                 fresh = icon;
@@ -196,7 +255,8 @@ impl Tray {
                 let stale = self.icon;
 
                 self.icon = fresh;
-                self.last_percent = percent;
+                self.percent = percent;
+                self.phase = phase;
 
                 // 系统切换到新图标后才能释放旧图标，否则托盘会短暂显示空图标
                 if !stale.is_null() {
@@ -351,7 +411,8 @@ fn put_tip(target: &mut [u16; 128], text: &str) {
 // ---------------------------------------------------------------- 图标绘制
 
 /// 圆球图标：底色随物理内存占用变化，数字用系统字体绘制。
-fn paint_icon(percent: i32) -> Vec<u8> {
+/// `phase` 为 `Some` 时叠加旋转扫描光带，用于清理过程中的动画。
+fn paint_icon(percent: i32, phase: Option<u32>) -> Vec<u8> {
     let percent = percent.clamp(0, 100);
     let (ball, ink) = ball_colors(percent);
     let text = percent.to_string();
@@ -402,7 +463,69 @@ fn paint_icon(percent: i32) -> Vec<u8> {
         }
     }
 
+    if let Some(phase) = phase {
+        paint_sweep(&mut pixels, phase);
+    }
+
     pixels
+}
+
+/// 清理动画：沿圆球顺时针旋转的雷达式扫描——扇区整体轻微提亮，靠近边缘的
+/// 环带是最亮的白色光弧，尾部渐隐。
+fn paint_sweep(pixels: &mut [u8], phase: u32) {
+    const TAU: f32 = std::f32::consts::TAU;
+    const SPAN: f32 = 1.7;
+
+    let start = (phase % ANIM_FRAMES) as f32 * (TAU / ANIM_FRAMES as f32);
+
+    for y in 0..32 {
+        for x in 0..32 {
+            let offset = ((y * 32 + x) * 4) as usize;
+            let coverage = pixels[offset + 3] as f32 / 255.0;
+
+            if coverage <= 0.0 {
+                continue;
+            }
+
+            let dx = x as f32 + 0.5 - 16.0;
+            let dy = y as f32 + 0.5 - 16.0;
+            let radius = (dx * dx + dy * dy).sqrt();
+            let mut angle = dy.atan2(dx);
+
+            if angle < 0.0 {
+                angle += TAU;
+            }
+
+            let mut delta = angle - start;
+
+            if delta < 0.0 {
+                delta += TAU;
+            }
+
+            if delta > SPAN {
+                continue;
+            }
+
+            // 头部最亮，尾部渐隐
+            let fade = (1.0 - delta / SPAN).powf(1.2);
+
+            // 扇区提亮，保证 16px 显示时也能看出旋转
+            let mut alpha = fade * coverage * 0.32;
+
+            if (10.0..=15.0).contains(&radius) {
+                // 外圈光弧：内外边缘各软化一点，让光带更柔和
+                let edge = ((radius - 10.0) / 1.4).min(1.0).min((15.0 - radius) / 1.4);
+
+                alpha = alpha.max(fade * edge * coverage * 0.95);
+            }
+
+            for channel in 0..3 {
+                let base = pixels[offset + channel] as f32;
+
+                pixels[offset + channel] = (base * (1.0 - alpha) + 255.0 * alpha).round() as u8;
+            }
+        }
+    }
 }
 
 /// 底色 / 数字颜色：<50 绿色，50-79 淡蓝，80-89 浅红，>=90 深红。
@@ -512,8 +635,8 @@ fn text_mask(text: &str, height: i32) -> Vec<u8> {
 }
 
 /// RGBA 像素 → 32bpp ARGB 图标句柄。
-fn create_icon(percent: i32) -> HICON {
-    let pixels = paint_icon(percent);
+fn create_icon(percent: i32, phase: Option<u32>) -> HICON {
+    let pixels = paint_icon(percent, phase);
 
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());

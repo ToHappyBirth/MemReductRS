@@ -25,6 +25,8 @@ const TIMER_DIALOG: usize = 2;
 pub const WM_TRAY: u32 = WM_APP + 100;
 const WM_CLEAN_STEP: u32 = WM_APP + 1;
 const WM_CLEAN_DONE: u32 = WM_APP + 2;
+/// 后台线程查询完自启状态后回填给 UI。
+const WM_AUTORUN: u32 = WM_APP + 3;
 
 const AUTOREDUCT_COOLDOWN: i64 = 30;
 const DIALOG_HOLD: Duration = Duration::from_secs(1);
@@ -120,7 +122,7 @@ impl Row {
 
 #[derive(Clone, Copy)]
 enum TrayCmd {
-    Show,
+    Clean,
     Menu,
 }
 
@@ -156,6 +158,10 @@ pub struct App {
     info: MemoryInfo,
     elevated: bool,
     autorun: bool,
+    /// 用户手动切换过自启后，忽略启动时后台查询的迟到结果。
+    autorun_user_set: bool,
+    /// 后台线程查询到的自启状态；消息只做通知，定时器兜底取走。
+    autorun_result: Arc<Mutex<Option<bool>>>,
     start_minimized: bool,
     results: Vec<String>,
 
@@ -193,6 +199,8 @@ impl App {
             info: sys::query_memory(),
             elevated: false,
             autorun: false,
+            autorun_user_set: false,
+            autorun_result: Arc::new(Mutex::new(None)),
             start_minimized,
             results: Vec::new(),
             tab: Tab::Home,
@@ -272,7 +280,26 @@ impl App {
             sys::enable_cleanup_privileges();
         }
 
-        self.autorun = sys::autorun_enabled();
+        // 查询自启状态要拉一次 schtasks（约 30 ms），放到后台线程，
+        // 结果写入共享槽后再发 WM_AUTORUN 通知，避免拖慢窗口首次显示；
+        // 即使通知被丢弃，1 秒定时器也会兜底取走结果
+        let hwnd = self.hwnd as usize;
+        let result = self.autorun_result.clone();
+
+        std::thread::Builder::new()
+            .name("autorun".into())
+            .spawn(move || {
+                let enabled = sys::autorun_enabled();
+
+                if let Ok(mut slot) = result.lock() {
+                    *slot = Some(enabled);
+                }
+
+                unsafe {
+                    PostMessageW(hwnd as HWND, WM_AUTORUN, 0, 0);
+                }
+            })
+            .ok();
 
         let tip = tooltip(&self.info);
 
@@ -289,6 +316,37 @@ impl App {
         }
 
         !self.start_minimized
+    }
+
+    /// 取走后台查询结果并回填自启状态；用户已手动切换过则直接丢弃。
+    /// 由 WM_AUTORUN 立即触发，1 秒定时器再兜底一次，避免通知丢失。
+    fn apply_autorun_result(&mut self) {
+        let value = self.autorun_result.lock().ok().and_then(|mut slot| slot.take());
+
+        if self.autorun_user_set {
+            return;
+        }
+
+        let Some(enabled) = value else {
+            return;
+        };
+
+        if self.autorun == enabled {
+            return;
+        }
+
+        self.autorun = enabled;
+
+        self.invalidate();
+    }
+
+    /// 用户手动切换自启：之后丢弃后台查询结果。
+    fn mark_autorun_manual(&mut self) {
+        self.autorun_user_set = true;
+
+        if let Ok(mut slot) = self.autorun_result.lock() {
+            *slot = None;
+        }
     }
 
     // ------------------------------------------------------------ 布局
@@ -1173,6 +1231,8 @@ impl App {
             Id::Autorun => {
                 let value = !self.autorun;
 
+                self.mark_autorun_manual();
+
                 if sys::set_autorun(value) {
                     self.autorun = value;
                 }
@@ -1237,17 +1297,17 @@ impl App {
         let event = (lparam as u32) & 0xFFFF;
 
         match event {
-            // 版本 4：单击与双击都只发 NIN_SELECT，用系统双击间隔自行判定
+            // 版本 4：单击与双击都只发 NIN_SELECT，用系统双击间隔自行判定。
+            // 左键单击不再有任何响应，只有双击才执行清理。
             NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
                 let now = Instant::now();
                 let threshold = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
 
                 match self.last_tray_click {
-                    // 左键单击不响应，只有双击才打开主界面
                     Some(previous) if now.duration_since(previous) <= threshold => {
                         self.last_tray_click = None;
 
-                        Some(TrayCmd::Show)
+                        Some(TrayCmd::Clean)
                     }
                     _ => {
                         self.last_tray_click = Some(now);
@@ -1257,8 +1317,14 @@ impl App {
                 }
             }
             // 旧版回调（NIM_SETVERSION 未生效时）
-            WM_LBUTTONDBLCLK => Some(TrayCmd::Show),
+            WM_LBUTTONDBLCLK => {
+                self.last_tray_click = None;
+
+                Some(TrayCmd::Clean)
+            }
             WM_CONTEXTMENU | WM_RBUTTONUP => Some(TrayCmd::Menu),
+            // 中键不提供任何交互
+            WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MBUTTONDBLCLK => None,
             _ => None,
         }
     }
@@ -1295,6 +1361,8 @@ impl App {
             Action::ToggleAutorun => {
                 let value = !self.autorun;
 
+                self.mark_autorun_manual();
+
                 if sys::set_autorun(value) {
                     self.autorun = value;
                 }
@@ -1323,6 +1391,9 @@ impl App {
 
         self.info = sys::query_memory();
 
+        // 兜底：若 WM_AUTORUN 通知因借用冲突被丢弃，这里补取后台查询结果
+        self.apply_autorun_result();
+
         let mut pending = None;
 
         // 看门狗：清理长时间无响应时放弃本次清理，恢复可操作状态；迟到的结果按代次号丢弃
@@ -1336,6 +1407,8 @@ impl App {
                     self.target = 0.0;
                     self.dialog_done = false;
                     self.done_at = None;
+
+                    self.stop_clean_animation();
 
                     let record = format!("[{}] 清理超时，已放弃本次清理", sys::local_timestamp());
 
@@ -1419,6 +1492,11 @@ impl App {
         self.dialog_done = false;
         self.done_at = None;
 
+        // 清理期间托盘圆球播放旋转动画
+        if let Some(tray) = self.tray.as_ref() {
+            tray.set_animating(true);
+        }
+
         let hwnd = self.hwnd as usize;
         let result = self.clean_result.clone();
         let generation = self.clean_generation;
@@ -1449,6 +1527,17 @@ impl App {
         });
 
         !auto
+    }
+
+    /// 停止托盘清理动画，并把图标立即恢复为最新占用率。
+    fn stop_clean_animation(&self) {
+        if let Some(tray) = self.tray.as_ref() {
+            tray.set_animating(false);
+
+            let percent = self.info.physical.percent.round() as i32;
+
+            tray.update(percent, &tooltip(&self.info));
+        }
     }
 
     fn on_clean_step(&mut self, done: usize, total: isize) {
@@ -1483,6 +1572,8 @@ impl App {
         self.auto_suppressed_until = None;
         self.info = sys::query_memory();
         self.config.set_tolerance(unix_now());
+
+        self.stop_clean_animation();
 
         let failures = outcome.failures();
         let timestamp = sys::local_timestamp();
@@ -2029,7 +2120,12 @@ unsafe fn handle_tray(hwnd: HWND, lparam: isize) {
         };
 
         match cmd {
-            TrayCmd::Show => execute(hwnd, Pending::Show),
+            // 双击圆球直接清理：反馈由托盘图标的旋转动画承担，不弹进度窗
+            TrayCmd::Clean => {
+                let _ = with_app(|app| {
+                    app.start_clean(false);
+                });
+            }
             TrayCmd::Menu => {
                 let Some(menu) = with_app(|app| Tray::build_menu(&app.config, app.autorun)) else {
                     return;
@@ -2156,6 +2252,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, message: u32, wparam: usize, lpa
             }
             WM_CLEAN_DONE => {
                 with_app(|app| app.on_clean_done());
+
+                0
+            }
+            WM_AUTORUN => {
+                with_app(|app| app.apply_autorun_result());
 
                 0
             }

@@ -5,6 +5,8 @@
 #![allow(non_camel_case_types)]
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 
 // ---------------------------------------------------------------- 掩码定义
@@ -268,6 +270,17 @@ unsafe extern "system" {
         returned: *mut u32,
     ) -> i32;
     fn RegOpenKeyExW(key: usize, subkey: *const u16, options: u32, access: u32, result: *mut usize) -> i32;
+    fn RegCreateKeyExW(
+        key: usize,
+        subkey: *const u16,
+        reserved: u32,
+        class: *const u16,
+        options: u32,
+        access: u32,
+        security: *const c_void,
+        result: *mut usize,
+        disposition: *mut u32,
+    ) -> i32;
     fn RegSetValueExW(key: usize, name: *const u16, reserved: u32, kind: u32, data: *const u8, size: u32) -> i32;
     fn RegQueryValueExW(key: usize, name: *const u16, reserved: *mut u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> i32;
     fn RegDeleteValueW(key: usize, name: *const u16) -> i32;
@@ -924,74 +937,192 @@ pub fn activate_existing_window(title: &str) {
 
 // ---------------------------------------------------------------- 自启动
 
-const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "Mem Reduct RS";
+/// 自启动使用「登录计划任务 + 最高权限」实现。
+///
+/// release 版带有 requireAdministrator 清单，而 Run 键注册的提权程序会在登录时
+/// 被 UAC 静默拦截（不弹窗也不启动），所以改用计划任务，由任务计划程序直接以
+/// 最高权限拉起进程。
+const AUTORUN_TASK: &str = "Mem Reduct RS";
+const AUTORUN_MARKER_KEY: &str = "Software\\Mem Reduct RS";
+const AUTORUN_MARKER_VALUE: &str = "AutorunPath";
+/// 旧版本写在 Run 键里的启动项，切换到计划任务后清理掉，避免重复启动。
+const LEGACY_RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const LEGACY_RUN_VALUE: &str = "Mem Reduct RS";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub fn autorun_enabled() -> bool {
+/// 调用 `schtasks.exe`，返回是否成功（不弹控制台窗口）。
+fn schtasks(arguments: &[&str]) -> bool {
+    let executable = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+        .join("System32")
+        .join("schtasks.exe");
+
+    std::process::Command::new(executable)
+        .args(arguments)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn autorun_task_exists() -> bool {
+    schtasks(&["/Query", "/TN", AUTORUN_TASK])
+}
+
+fn current_executable() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|executable| executable.to_string_lossy().into_owned())
+}
+
+/// 计划任务本身不记录“给哪个路径创建的”，把路径写进独立注册表值用于比对，
+/// 程序被移动后不会误报为已启用。
+fn autorun_marker() -> Option<String> {
     unsafe {
         let mut key: usize = 0;
-        let subkey = wide(RUN_KEY);
+        let subkey = wide(AUTORUN_MARKER_KEY);
 
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
-            return false;
+            return None;
         }
 
-        let name = wide(RUN_VALUE);
+        let name = wide(AUTORUN_MARKER_VALUE);
         let mut kind = 0u32;
         let mut size = 0u32;
-        let mut matches = false;
+        let mut stored = None;
 
         if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, null_mut(), &mut size) == 0 && size >= 2 {
             let mut data = vec![0u8; size as usize];
 
             if RegQueryValueExW(key, name.as_ptr(), null_mut(), &mut kind, data.as_mut_ptr(), &mut size) == 0 {
-                let stored: Vec<u16> = data
+                let units: Vec<u16> = data
                     .chunks_exact(2)
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .take_while(|unit| *unit != 0)
                     .collect();
 
-                if let Ok(executable) = std::env::current_exe() {
-                    let expected = wide(&format!("\"{}\"", executable.to_string_lossy()));
-
-                    // 只认当前 exe 路径，程序移动后不再误报为已启用
-                    matches = stored.as_slice() == &expected[..expected.len() - 1];
-                }
+                stored = Some(String::from_utf16_lossy(&units));
             }
         }
 
         RegCloseKey(key);
 
-        matches
+        stored
     }
 }
 
-pub fn set_autorun(enabled: bool) -> bool {
+fn set_autorun_marker(path: Option<&str>) -> bool {
     unsafe {
         let mut key: usize = 0;
-        let subkey = wide(RUN_KEY);
+        let subkey = wide(AUTORUN_MARKER_KEY);
 
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+        let created = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut key,
+            null_mut(),
+        ) == 0;
+
+        if !created {
             return false;
         }
 
-        let name = wide(RUN_VALUE);
-        let ok;
+        let name = wide(AUTORUN_MARKER_VALUE);
+        let ok = match path {
+            Some(path) => {
+                let value: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
-        if enabled {
-            let executable = std::env::current_exe().unwrap_or_default();
-            let value = wide(&format!("\"{}\"", executable.to_string_lossy()));
-            let bytes = value.as_ptr() as *const u8;
-            let size = (value.len() * std::mem::size_of::<u16>()) as u32;
+                RegSetValueExW(
+                    key,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    value.as_ptr() as *const u8,
+                    (value.len() * std::mem::size_of::<u16>()) as u32,
+                ) == 0
+            }
+            None => {
+                RegDeleteValueW(key, name.as_ptr());
 
-            ok = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, bytes, size) == 0;
-        } else {
-            ok = RegDeleteValueW(key, name.as_ptr()) == 0;
-        }
+                true
+            }
+        };
 
         RegCloseKey(key);
 
         ok
+    }
+}
+
+/// 删除旧版 Run 键启动项。
+fn clear_legacy_autorun() {
+    unsafe {
+        let mut key: usize = 0;
+        let subkey = wide(LEGACY_RUN_KEY);
+
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return;
+        }
+
+        let name = wide(LEGACY_RUN_VALUE);
+
+        RegDeleteValueW(key, name.as_ptr());
+        RegCloseKey(key);
+    }
+}
+
+pub fn autorun_enabled() -> bool {
+    let Some(executable) = current_executable() else {
+        return false;
+    };
+
+    autorun_task_exists() && autorun_marker().as_deref() == Some(executable.as_str())
+}
+
+pub fn set_autorun(enabled: bool) -> bool {
+    clear_legacy_autorun();
+
+    let Some(executable) = current_executable() else {
+        return false;
+    };
+
+    if enabled {
+        let command = format!("\"{}\"", executable);
+        let ok = schtasks(&[
+            "/Create",
+            "/F",
+            "/TN",
+            AUTORUN_TASK,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            // 交互式令牌：登录后在用户会话里启动，托盘图标才能显示
+            "/IT",
+            "/TR",
+            &command,
+        ]);
+
+        if ok && set_autorun_marker(Some(&executable)) {
+            return true;
+        }
+
+        // 失败时回滚，避免留下指向旧路径的任务
+        set_autorun_marker(None);
+        schtasks(&["/Delete", "/F", "/TN", AUTORUN_TASK]);
+
+        false
+    } else {
+        set_autorun_marker(None);
+
+        // 任务本就不存在时 Delete 会返回错误，按“已关闭”处理
+        schtasks(&["/Delete", "/F", "/TN", AUTORUN_TASK]) || !autorun_task_exists()
     }
 }
 

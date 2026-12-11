@@ -18,7 +18,7 @@ Windows 内存清理工具 [Mem Reduct](https://github.com/henrypp/memreduct) �
 - 托盘常驻
   - 圆球图标内显示物理内存占用百分比，按占用变色（<50 绿、50~79 淡蓝、80~89 浅红、≥90 深红）
   - 悬停显示提示：物理内存 / 页面文件 / 缓存占用
-- 开机自启、启动时隐藏到托盘
+- 开机自启、启动时隐藏到托盘（自启通过登录计划任务以最高权限启动，避免提权程序被 UAC 拦截）
 - 清理弹窗：屏幕居中置顶，20% 不透明度、10px 圆角、抗锯齿环形进度，完成后显示 OK 并在 1 秒后自动关闭
 
 > **注意**：若勾选带 `*` 的「已修改页面列表」「待机列表」，会明显卡顿一下。
@@ -27,7 +27,8 @@ Windows 内存清理工具 [Mem Reduct](https://github.com/henrypp/memreduct) �
 
 | 鼠标操作 | 行为 |
 | --- | --- |
-| 左键 | 打开主窗口 |
+| 左键单击 | 无响应 |
+| 左键双击 | 立即清理，圆球图标播放旋转扫描动画直到清理结束 |
 | 右键 | 弹出菜单：显示/隐藏、立即清理、超阈值时自动清理、按周期自动清理、清理区域、开机自启、设置…、退出 |
 
 关闭主窗口只会隐藏到托盘，退出请使用托盘菜单的「退出」。
@@ -99,7 +100,7 @@ release 构建会通过 [build.rs](build.rs) 嵌入 `requireAdministrator` 清�
 | [src/ui.rs](src/ui.rs) | 主窗口与清理弹窗：消息循环、自绘控件、动画、图层渲染 |
 | [src/win.rs](src/win.rs) | user32 / gdi32 / shell32 声明（raw-dylib）与绘图封装 |
 | [src/tray.rs](src/tray.rs) | 托盘图标（GDI 绘制圆球与数字）、悬停提示、原生右键菜单 |
-| [src/sys.rs](src/sys.rs) | 内存采集、NT 清理接口、权限、自启注册表、DWM 窗口样式 |
+| [src/sys.rs](src/sys.rs) | 内存采集、NT 清理接口、权限、自启计划任务、DWM 窗口样式 |
 | [src/config.rs](src/config.rs) | INI 读取/写入、portable 路径解析 |
 | [build.rs](build.rs) | 生成图标 / UAC 清单资源并交给链接器嵌入 |
 | [assets/app.ico](assets/app.ico) | 16 ~ 256 多尺寸程序图标 |
