@@ -1,0 +1,116 @@
+# Mem Reduct RS
+
+Windows 内存清理工具 [Mem Reduct](https://github.com/henrypp/memreduct) 的 Rust 重写版。
+
+界面完全由 Win32 + GDI 自绘，**不依赖任何第三方 crate**，release 单文件 exe 约 **280 KB**（含 16/24/32/48/64/256 六档程序图标）。
+
+## 功能
+
+- 实时监控物理内存、页面文件、系统缓存（每秒刷新）
+- 清理 8 类内存区域，并刷新卷缓存：
+  - 工作集、系统文件缓存、已修改文件缓存、已修改页面列表
+  - 待机列表、待机列表（无优先级）、注册表缓存、内存列表合并
+- 自动清理
+  - 超阈值时清理：阈值 20% ~ 90%，滑块刻度 40 / 60
+  - 按周期清理：周期 30 ~ 120 分钟，滑块刻度 60 / 90
+- 托盘常驻
+  - 圆球图标内显示物理内存占用百分比，按占用变色（<50 绿、50~79 淡蓝、80~89 浅红、≥90 深红）
+  - 悬停显示提示：物理内存 / 页面文件 / 缓存占用
+- 开机自启、启动时隐藏到托盘
+- 清理弹窗：屏幕居中置顶，20% 不透明度、10px 圆角、抗锯齿环形进度，完成后显示 OK 并在 1 秒后自动关闭
+
+## 托盘交互
+
+| 鼠标操作 | 行为 |
+| --- | --- |
+| 左键单击 | 无动作 |
+| 左键双击 | 打开主窗口 |
+| 右键 | 弹出菜单：显示/隐藏、立即清理、超阈值时自动清理、按周期自动清理、清理区域、开机自启、设置…、退出 |
+
+关闭主窗口只会隐藏到托盘，退出请使用托盘菜单的「退出」。
+
+## 环境要求
+
+- Windows 10 / 11（x64 或 arm64）
+- Rust 1.85 及以上（edition 2024）
+- MSVC 工具链与 Windows SDK（链接阶段需要 `link.exe`）
+
+## 构建与打包
+
+双击 `build.bat`（等价于仅构建 amd64 并打包）：
+
+```bat
+build.bat         :: amd64
+build.bat all     :: amd64 + arm64
+```
+
+脚本文本输出到 `dist\`：
+
+```
+dist\MemReductRS-<版本>-amd64.exe
+dist\MemReductRS-<版本>-arm64.exe   （仅 all 模式）
+dist\MemReductRS-<版本>.zip         （含 exe 与 README）
+```
+
+也可以直接用 cargo：
+
+```bat
+cargo build --release
+:: 产物：target\release\memreduct-rs.exe
+```
+
+release 构建会通过 [build.rs](build.rs) 嵌入 `requireAdministrator` 清单，双击即弹 UAC；debug 构建不提权，便于调试界面。
+
+## 命令行参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `-clean` | 按配置的清理区域执行一次清理（未提权时自动请求提权重启） |
+| `-clean:full` | 清理全部内存区域 |
+| `-diag` | 弹窗显示采集诊断信息 |
+| `-help` | 显示参数说明 |
+
+## 配置文件
+
+- 默认路径：`%APPDATA%\Henry++\Mem Reduct\memreduct.ini`
+- **portable 模式**：若 exe 同目录存在 `memreduct.ini`，则读写该文件
+
+键名与原版 Mem Reduct 兼容，常用键：
+
+| 键 | 说明 |
+| --- | --- |
+| `AutoreductEnable` | 是否启用超阈值自动清理 |
+| `AutoreductValue` | 阈值百分比（读取时限制在 20 ~ 90） |
+| `AutoreductIntervalEnable` | 是否启用按周期自动清理 |
+| `AutoreductIntervalValue` | 周期分钟数（读取时限制在 30 ~ 120） |
+| `IsStartMinimized` | 启动时隐藏到托盘 |
+| `AlwaysOnTop` | 窗口置顶 |
+| `IsAllowStandbyListCleanup` | 是否允许清理待机列表 |
+| `ReductMask2` | 勾选的清理区域位掩码 |
+| `StatisticLastReduct` | 上次清理时间戳 |
+
+## 项目结构
+
+| 文件 | 职责 |
+| --- | --- |
+| [src/main.rs](src/main.rs) | 入口、命令行参数、单实例、提权重启 |
+| [src/ui.rs](src/ui.rs) | 主窗口与清理弹窗：消息循环、自绘控件、动画、图层渲染 |
+| [src/win.rs](src/win.rs) | user32 / gdi32 / shell32 声明（raw-dylib）与绘图封装 |
+| [src/tray.rs](src/tray.rs) | 托盘图标（GDI 绘制圆球与数字）、悬停提示、原生右键菜单 |
+| [src/sys.rs](src/sys.rs) | 内存采集、NT 清理接口、权限、自启注册表、DWM 窗口样式 |
+| [src/config.rs](src/config.rs) | INI 读取/写入、portable 路径解析 |
+| [build.rs](build.rs) | 生成图标 / UAC 清单资源并交给链接器嵌入 |
+| [assets/app.ico](assets/app.ico) | 16 ~ 256 多尺寸程序图标 |
+
+## 实现说明
+
+- 所有 Win32 API 通过 `#[link(name = "...", kind = "raw-dylib")]` 直接绑定系统 DLL，无需 `windows`/`winapi` crate
+- 主窗口使用内存 DC 双缓冲 + `BitBlt`，避免闪烁
+- 清理弹窗使用分层窗口：`UpdateLayeredWindow` 提交逐像素**预乘 alpha**，整块底色 20% 不透明，四角 10px 圆角由 alpha 遮罩裁出
+- 环形进度按 4×4 子采样覆盖率光栅化，边缘抗锯齿
+- release 编译选项：`opt-level = "z"`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`
+
+## 已知限制
+
+- 清理弹窗是“真实透明”而非模糊毛玻璃：Windows 上模糊背景层与逐像素透视无法同时保留
+- 清理待机列表等区域需要管理员权限，未提权时相关项会失败（`-clean` 模式会提示失败数量与首个 NTSTATUS）

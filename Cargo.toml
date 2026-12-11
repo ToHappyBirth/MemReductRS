@@ -1,0 +1,14 @@
+[package]
+name = "memreduct-rs"
+version = "0.1.0"
+edition = "2024"
+
+# 界面不再依赖任何 crate：Win32 + GDI 全部通过 raw-dylib 直连系统 DLL。
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
