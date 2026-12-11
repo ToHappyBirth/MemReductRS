@@ -1,6 +1,6 @@
 [package]
 name = "memreduct-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 # 界面不再依赖任何 crate：Win32 + GDI 全部通过 raw-dylib 直连系统 DLL。

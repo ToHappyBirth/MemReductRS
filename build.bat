@@ -20,7 +20,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 rem 版本号取自 Cargo.toml 的 version 字段
-set "VERSION=0.2.0"
+set "VERSION=0.3.0"
 for /f "tokens=2 delims== " %%v in ('findstr /b /c:"version = " Cargo.toml') do set "VERSION=%%~v"
 
 set "ALL=0"
